@@ -452,6 +452,36 @@ def test_cams2wps_and_wrf2palm() -> None:
         assert r_ph["field_count"] == 55
         assert r_sa["field_count"] == 115
         assert r_sa["wrf_domain"] == "d02"
+
+        cfg_2sp_fp = root / "palm_2sp.yaml"
+        cfg_2sp = {
+            **cfg,
+            "chemistry": {
+                "palm_mode": "phstatp-salsa",
+                "wrf_chem_opt": 100,
+                "salsa_mass_species": ["DU", "OC"],
+                "dynamic_complevel": 1,
+            },
+        }
+        cfg_2sp_fp.write_text(yaml.safe_dump(cfg_2sp))
+        dyn_2sp_path = root / "dyn_sa_2sp.nc"
+        r_sa2 = generate_palm_dynamic_driver(cfg_2sp_fp, "2026-11-14", output_path=dyn_2sp_path)
+        assert r_sa2["field_count"] == 115
+        with Dataset(root / "dyn_sa.nc", "r") as d7, Dataset(dyn_2sp_path, "r") as d2:
+            assert d2.dimensions["composition_index"].size == 2
+            assert d2.getncattr("salsa_small_bin_composition") == "lumped_2_dry_species"
+            assert d2.variables["init_atmosphere_pt"].filters().get("zlib") is True
+            assert d2.variables["ls_forcing_left_aerosol_mass"].filters().get("zlib") is True
+            m7_init = np.asarray(d7.variables["init_atmosphere_aerosol_mass"][:])
+            m2_init = np.asarray(d2.variables["init_atmosphere_aerosol_mass"][:])
+            assert np.allclose(m7_init.sum(axis=-1), m2_init.sum(axis=-1), rtol=1e-12, atol=1e-12)
+            # Check DU component preserved and remaining species lumped into OC
+            names7 = [b"".join(row).decode("ascii").strip() for row in d7.variables["composition_name"][:]]
+            du7_idx = names7.index("DU")
+            assert np.allclose(m7_init[:, :, du7_idx], m2_init[:, :, 0], rtol=1e-12, atol=1e-12)
+            m7_left = np.asarray(d7.variables["ls_forcing_left_aerosol_mass"][:])
+            m2_left = np.asarray(d2.variables["ls_forcing_left_aerosol_mass"][:])
+            assert np.allclose(m7_left.sum(axis=-1), m2_left.sum(axis=-1), rtol=1e-12, atol=1e-12)
     print("  -> Test 3 PASSED.")
 
 

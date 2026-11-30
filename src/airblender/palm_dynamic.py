@@ -353,7 +353,10 @@ def _discover_wrf_source(
 
 
 def _enforce_aerosol_compatibility(
-    num_arr: np.ndarray, mass_arr: np.ndarray, edges: np.ndarray
+    num_arr: np.ndarray,
+    mass_arr: np.ndarray,
+    edges: np.ndarray,
+    densities: np.ndarray = salsa_remap.TARGET_DENSITIES,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Ensure exact dry bin mean volume / number consistency expected by PALM `salsa_absolute_compatibility`."""
     n = np.maximum(0.0, np.asarray(num_arr, dtype=np.float64)).copy()
@@ -368,7 +371,7 @@ def _enforce_aerosol_compatibility(
         n[tiny_mass] = 0.0
         m[tiny_mass, :] = 0.0
 
-    vol = (m / salsa_remap.TARGET_DENSITIES).sum(axis=-1)
+    vol = (m / np.asarray(densities, dtype=np.float64)).sum(axis=-1)
     active = tot_m > 1.0e-15
     if np.any(active):
         d_eff = np.cbrt(6.0 * np.maximum(vol, 0.0) / (np.pi * np.maximum(n, 1.0e-300)))
@@ -794,6 +797,41 @@ def expected_chem_opt_val(chem_cfg: dict[str, Any]) -> int:
     return int(chem_cfg.get("wrf_chem_opt", 100))
 
 
+def _resolve_salsa_components(chem_cfg: dict[str, Any]) -> tuple[tuple[str, ...], np.ndarray]:
+    """Validate configured SALSA dry components and return names paired with densities."""
+    raw = chem_cfg.get("salsa_mass_species")
+    if not raw:
+        comp_names = tuple(salsa_remap.COMPONENTS)
+    else:
+        comp_names = tuple(str(c).strip() for c in raw)
+    unknown = [c for c in comp_names if c not in salsa_remap.COMPONENTS]
+    if not comp_names or unknown:
+        raise ValueError(f"Unsupported salsa_mass_species {comp_names}; valid={salsa_remap.COMPONENTS}")
+    if len(set(comp_names)) != len(comp_names):
+        raise ValueError(f"Duplicate entries in salsa_mass_species: {comp_names}")
+    density_map = dict(zip(salsa_remap.COMPONENTS, salsa_remap.TARGET_DENSITIES))
+    densities = np.array([density_map[c] for c in comp_names], dtype=np.float64)
+    return comp_names, densities
+
+
+def _reduce_salsa_mass_components(
+    full_mass: np.ndarray, target_components: tuple[str, ...]
+) -> np.ndarray:
+    """Conserve total dry aerosol mass when projecting 7 WRF-SALSA components onto a subset."""
+    if target_components == tuple(salsa_remap.COMPONENTS):
+        return full_mass
+    lump_target = next(
+        (c for c in ("SO4", "OC", "SS") if c in target_components),
+        target_components[-1],
+    )
+    lump_idx = target_components.index(lump_target)
+    out = np.zeros(full_mass.shape[:-1] + (len(target_components),), dtype=np.float64)
+    for src_idx, src_name in enumerate(salsa_remap.COMPONENTS):
+        dst_idx = target_components.index(src_name) if src_name in target_components else lump_idx
+        out[..., dst_idx] += full_mass[..., src_idx]
+    return out
+
+
 def generate_palm_dynamic_driver(
     config_or_path: dict[str, Any] | str | Path,
     date_str: str | None = None,
@@ -961,10 +999,16 @@ def generate_palm_dynamic_driver(
     edges = salsa_remap.target_edges()
     max_unres_frac = 0.0
     max_floored_kg = 0.0
+    salsa_components, salsa_densities = _resolve_salsa_components(chem_cfg)
+    io_cfg = config.get("io", {})
+    dyn_complevel = int(chem_cfg.get("dynamic_complevel", io_cfg.get("dynamic_complevel", 1)))
     if palm_mode == "phstatp-salsa":
         prefixes = ("init_atmosphere_",) + tuple(f"ls_forcing_{s}_" for s in ("left", "right", "south", "north", "top"))
         for p in prefixes:
-            n_clean, m_clean = _enforce_aerosol_compatibility(fields[p + "aerosol"], fields[p + "aerosol_mass"], edges)
+            reduced_m = _reduce_salsa_mass_components(fields[p + "aerosol_mass"], salsa_components)
+            n_clean, m_clean = _enforce_aerosol_compatibility(
+                fields[p + "aerosol"], reduced_m, edges, densities=salsa_densities
+            )
             fields[p + "aerosol"] = n_clean
             fields[p + "aerosol_mass"] = m_clean
             mapped = m_clean.sum(axis=-1)
@@ -1006,7 +1050,11 @@ def generate_palm_dynamic_driver(
                 "salsa_aerosol_input_schema": salsa_remap.SCHEMA,
                 "salsa_antha_policy": "exclude",
                 "salsa_aerosol_mass_basis": "dry_particle_mass",
-                "salsa_small_bin_composition": "all_seven_dry_species",
+                "salsa_small_bin_composition": (
+                    "all_seven_dry_species"
+                    if len(salsa_components) == 7
+                    else f"lumped_{len(salsa_components)}_dry_species"
+                ),
                 "salsa_auxiliary_gas_policy": "deposition_only_research_floor_1_molecule_m3",
                 "salsa_aerosol_qualification": "research_only",
                 "salsa_research_assumptions_acknowledged": "true",
@@ -1039,7 +1087,7 @@ def generate_palm_dynamic_driver(
 
             if palm_mode in ("phstatp-salsa", "legacy_3spec"):
                 dmid = np.sqrt(edges[:-1] * edges[1:]) if palm_mode == "phstatp-salsa" else LEGACY_3SPEC_DMID_M
-                comp_names = salsa_remap.COMPONENTS if palm_mode == "phstatp-salsa" else ("OC", "DU", "SS")
+                comp_names = salsa_components if palm_mode == "phstatp-salsa" else ("OC", "DU", "SS")
                 d.createDimension("Dmid", len(dmid))
                 d.createDimension("composition_index", len(comp_names))
                 d.createDimension("max_string_length", 25)
@@ -1065,7 +1113,12 @@ def generate_palm_dynamic_driver(
                         else "f4"
                     )
                     fill = np.float64(-9999.0) if dtype == "f8" else np.float32(-9999.0)
-                    v = d.createVariable(f_name, dtype, dims, fill_value=fill)
+                    comp_kw = (
+                        {"zlib": True, "complevel": dyn_complevel, "shuffle": True}
+                        if (dyn_complevel > 0 and len(dims) >= 2)
+                        else {}
+                    )
+                    v = d.createVariable(f_name, dtype, dims, fill_value=fill, **comp_kw)
                     v[:] = f_arr.astype(np.float64 if dtype == "f8" else np.float32)
                     v.units = units
                     if palm_mode == "phstatp-salsa" and any(f_name.endswith(f"_{q}_aerosol_mass") for q in QC_LABELS):
@@ -1074,7 +1127,12 @@ def generate_palm_dynamic_driver(
                         v.lod = np.int32(lod)
                 else:
                     dims = _met_dimensions(f_name)
-                    v = d.createVariable(f_name, "f4", dims, fill_value=np.float32(-9999.0))
+                    comp_kw = (
+                        {"zlib": True, "complevel": dyn_complevel, "shuffle": True}
+                        if (dyn_complevel > 0 and len(dims) >= 2)
+                        else {}
+                    )
+                    v = d.createVariable(f_name, "f4", dims, fill_value=np.float32(-9999.0), **comp_kw)
                     v[:] = f_arr.astype(np.float32)
                     comp = f_name.rsplit("_", 1)[-1]
                     v.units = (
