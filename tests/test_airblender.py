@@ -1364,6 +1364,143 @@ def test_made_and_mosaic_modal_diameter_invariants() -> None:
     print(f"  -> Test 10 PASSED ({checked_pairs} MADE pairs + 7 MOSAIC bins verified).")
 
 
+def test_five_point_bdy_stencil_and_trailing_tendency() -> None:
+    print("[Test 11] 5-point lateral boundary stencil (`bdy_width=5`, WRF inward order) & trailing tendency...")
+    nx, ny, nz = 12, 10, 5
+    bdy_timestamps = ["2026-11-14_00:00:00", "2026-11-14_03:00:00", "2026-11-14_06:00:00"]
+    all_timestamps = bdy_timestamps + ["2026-11-14_09:00:00"]
+    lats = np.linspace(28.5, 22.5, 11)
+    lons = np.linspace(48.5, 54.5, 11)
+    levs = np.arange(1, 6, dtype=np.float32)
+    pv = np.array([2000.0, 15000.0, 35000.0, 60000.0, 85000.0, 0.0, 0.0, 0.05, 0.25, 0.55, 0.85, 1.0], dtype=np.float32)
+
+    lat2d_wrf, lon2d_wrf = np.meshgrid(np.linspace(24.0, 27.0, ny), np.linspace(50.0, 53.0, nx), indexing="ij")
+    # Sloped terrain surface pressure so pressure varies across the 5-cell boundary strip
+    psfc_wrf = 101325.0 - 1500.0 * (lat2d_wrf - 24.0) - 2000.0 * (lon2d_wrf - 50.0)
+    lat2d_cams, lon2d_cams = np.meshgrid(lats, lons, indexing="ij")
+    sp_cams = 101325.0 - 1500.0 * (lat2d_cams - 24.0) - 2000.0 * (lon2d_cams - 50.0)
+
+    def _run_case(with_trailing_donor: bool, tmp_root: Path):
+        cams_dir = tmp_root / "cams"
+        met_dir = tmp_root / "met"
+        wrf_dir = tmp_root / "wrf"
+        cams_dir.mkdir()
+        met_dir.mkdir()
+        wrf_dir.mkdir()
+
+        # Make wrfbdy_d01 with 3 timesteps (00, 03, 06), while met_em can have 3 or 4 timesteps
+        _make_wrf_grid_and_met(wrf_dir, met_dir, bdy_timestamps, dom="d01", nx=nx, ny=ny, nz=nz)
+        met_list = all_timestamps if with_trailing_donor else bdy_timestamps
+        for ts in met_list:
+            met_fp = met_dir / f"met_em.d01.{ts.replace(':', '_')}.nc"
+            if not met_fp.exists():
+                with Dataset(met_fp, "w") as d:
+                    d.createDimension("Time", 1)
+                    d.createDimension("south_north", ny)
+                    d.createDimension("west_east", nx)
+                    _write_char_times(d, [ts])
+                    d.createVariable("PSFC", "f4", ("Time", "south_north", "west_east"))[0, :, :] = psfc_wrf
+                    d.createVariable("XLAT_M", "f4", ("Time", "south_north", "west_east"))[0, :, :] = lat2d_wrf
+                    d.createVariable("XLONG_M", "f4", ("Time", "south_north", "west_east"))[0, :, :] = lon2d_wrf
+            else:
+                with Dataset(met_fp, "r+") as d:
+                    d.variables["PSFC"][0, :, :] = psfc_wrf
+
+        ts_used = all_timestamps if with_trailing_donor else bdy_timestamps
+        times_np = np.array([t.replace("_", "T") for t in ts_used], dtype="datetime64[s]")
+        with Dataset(cams_dir / "ECMWF-CAMS_sfc_20261114.nc", "w") as d:
+            d.createDimension("forecast_period", len(ts_used))
+            d.createDimension("latitude", len(lats))
+            d.createDimension("longitude", len(lons))
+            vt = d.createVariable("valid_time", "i8", ("forecast_period",))
+            vt.units = "seconds since 1970-01-01 00:00:00"
+            vt[:] = (times_np - np.datetime64("1970-01-01T00:00:00")).astype("int64")
+            d.createVariable("latitude", "f4", ("latitude",))[:] = lats
+            d.createVariable("longitude", "f4", ("longitude",))[:] = lons
+            sp_v = d.createVariable("sp", "f4", ("forecast_period", "latitude", "longitude"))
+            for ti in range(len(ts_used)):
+                sp_v[ti, :, :] = sp_cams
+
+        with Dataset(cams_dir / "ECMWF-CAMS_ml_20261114.nc", "w") as d:
+            d.createDimension("forecast_period", len(ts_used))
+            d.createDimension("model_level", len(levs))
+            d.createDimension("latitude", len(lats))
+            d.createDimension("longitude", len(lons))
+            vt = d.createVariable("valid_time", "i8", ("forecast_period",))
+            vt.units = "seconds since 1970-01-01 00:00:00"
+            vt[:] = (times_np - np.datetime64("1970-01-01T00:00:00")).astype("int64")
+            d.createVariable("model_level", "f4", ("model_level",))[:] = levs
+            d.createVariable("latitude", "f4", ("latitude",))[:] = lats
+            d.createVariable("longitude", "f4", ("longitude",))[:] = lons
+            go3 = d.createVariable("go3", "f4", ("forecast_period", "model_level", "latitude", "longitude"))
+            go3.GRIB_pv = pv
+            for ti in range(len(ts_used)):
+                spatial = 10.0 + 3.0 * (lat2d_cams - 22.0) + 5.0 * (lon2d_cams - 48.0)
+                go3[ti, :, :, :] = ((1.0 + 0.5 * ti) * (spatial[None, :, :] + 2.0 * levs[:, None, None])) * 1.0e-8
+
+        run_wrf_icbc(
+            source="cams",
+            reanalysis_dir=cams_dir,
+            wrf_dir=wrf_dir,
+            wrf_met_dir=met_dir,
+            do_ic=True,
+            do_bc=True,
+            zero_out_first=True,
+            streams=("ml",),
+        )
+        return wrf_dir / "wrfinput_d01", wrf_dir / "wrfbdy_d01"
+
+    with tempfile.TemporaryDirectory(prefix="airblender_bdy5_") as tmp1:
+        ic_fp, bd_fp = _run_case(True, Path(tmp1))
+        with Dataset(ic_fp, "r") as dic, Dataset(bd_fp, "r") as dbd:
+            o3_ic = np.asarray(dic.variables["o3"][0])  # (nz, ny, nx)
+            bxs = np.asarray(dbd.variables["o3_BXS"][:])
+            bxe = np.asarray(dbd.variables["o3_BXE"][:])
+            bys = np.asarray(dbd.variables["o3_BYS"][:])
+            bye = np.asarray(dbd.variables["o3_BYE"][:])
+            btxs = np.asarray(dbd.variables["o3_BTXS"][:])
+            btxe = np.asarray(dbd.variables["o3_BTXE"][:])
+            btys = np.asarray(dbd.variables["o3_BTYS"][:])
+            btye = np.asarray(dbd.variables["o3_BTYE"][:])
+
+            # Exact cell-for-cell match across all 5 stencil rows (including East & North inward reversal!)
+            for b in range(5):
+                assert np.allclose(bxs[0, b, :, :], o3_ic[:, :, b], rtol=1e-5, atol=1e-8), f"BXS mismatch at b={b}"
+                assert np.allclose(bxe[0, b, :, :], o3_ic[:, :, nx - 1 - b], rtol=1e-5, atol=1e-8), f"BXE reversal mismatch at b={b}"
+                assert np.allclose(bys[0, b, :, :], o3_ic[:, b, :], rtol=1e-5, atol=1e-8), f"BYS mismatch at b={b}"
+                assert np.allclose(bye[0, b, :, :], o3_ic[:, ny - 1 - b, :], rtol=1e-5, atol=1e-8), f"BYE reversal mismatch at b={b}"
+
+            # Confirm 5 rows are NOT identical clones
+            assert np.min(np.abs(bxs[0, 0] - bxs[0, 4])) > 1e-4
+            assert np.min(np.abs(bxe[0, 0] - bxe[0, 4])) > 1e-4
+            assert np.min(np.abs(bys[0, 0] - bys[0, 4])) > 1e-4
+            assert np.min(np.abs(bye[0, 0] - bye[0, 4])) > 1e-4
+
+            # Donor grows by +0.5 * base every 3h step -> step difference equals 0.5 * B[0], uniform across t=0,1,2!
+            expected_bt_xs = 0.5 * bxs[0] / 10800.0
+            expected_bt_xe = 0.5 * bxe[0] / 10800.0
+            expected_bt_ys = 0.5 * bys[0] / 10800.0
+            expected_bt_ye = 0.5 * bye[0] / 10800.0
+            for t_idx in (0, 1, 2):
+                assert np.allclose(btxs[t_idx], expected_bt_xs, rtol=1e-5, atol=1e-11), f"BTXS failed at t={t_idx}"
+                assert np.allclose(btxe[t_idx], expected_bt_xe, rtol=1e-5, atol=1e-11), f"BTXE failed at t={t_idx}"
+                assert np.allclose(btys[t_idx], expected_bt_ys, rtol=1e-5, atol=1e-11), f"BTYS failed at t={t_idx}"
+                assert np.allclose(btye[t_idx], expected_bt_ye, rtol=1e-5, atol=1e-11), f"BTYE failed at t={t_idx}"
+
+    # Verify graceful fallback to 0.0 trailing tendency when t_next donor & met_em are absent
+    with tempfile.TemporaryDirectory(prefix="airblender_bdy5_notrail_") as tmp2:
+        _ic_fp2, bd_fp2 = _run_case(False, Path(tmp2))
+        with Dataset(bd_fp2, "r") as dbd2:
+            assert np.all(np.abs(dbd2.variables["o3_BTXS"][0]) > 0.0)
+            assert np.all(np.abs(dbd2.variables["o3_BTXS"][1]) > 0.0)
+            assert np.allclose(dbd2.variables["o3_BTXS"][2], 0.0, atol=1e-12)
+            assert np.allclose(dbd2.variables["o3_BTXE"][2], 0.0, atol=1e-12)
+            assert np.allclose(dbd2.variables["o3_BTYS"][2], 0.0, atol=1e-12)
+            assert np.allclose(dbd2.variables["o3_BTYE"][2], 0.0, atol=1e-12)
+
+    print("  -> Test 11 PASSED.")
+
+
 def main() -> None:
     print("=" * 68)
     print(" Running AirBlender Verification Suite")
@@ -1378,6 +1515,7 @@ def main() -> None:
     test_cams_error_classification_and_circuit_breaker()
     test_vectorized_wrf_regrid_and_bilinear_cache()
     test_made_and_mosaic_modal_diameter_invariants()
+    test_five_point_bdy_stencil_and_trailing_tendency()
     print("=" * 68)
     print(" ALL AIRBLENDER CHECKS PASSED (100% OK)")
     print("=" * 68)

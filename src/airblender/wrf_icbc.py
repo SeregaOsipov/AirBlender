@@ -1,6 +1,7 @@
 """Unified donor-to-WRF-Chem IC/BC injector (`cams`, `merra2`, `emac`)."""
 from __future__ import annotations
 
+from datetime import timedelta
 import os
 from pathlib import Path
 import time
@@ -8,6 +9,7 @@ from typing import Iterable, Sequence
 
 import netCDF4 as nc
 import numpy as np
+import pandas as pd
 import xarray as xr
 
 from airblender.physics.dsl import parse_mapping_rule
@@ -17,6 +19,7 @@ from airblender.regrid.wrf_regrid import (
     get_met_file_by_time,
     hor_interpolate_3d_field_on_wrf_boundary,
     hor_interpolate_3d_field_on_wrf_grid,
+    unravel_boundary_to_wrfbdy_dict,
     update_boundaries,
     update_tendency_boundaries,
     ver_interpolate_3d_field_on_wrf_boundary,
@@ -151,6 +154,124 @@ def _write_ic_slice(
     print("DONE: INITIAL CONDITIONS")
 
 
+def _open_met_with_boundary_coords(
+    met_fp: str | Path, wrf_ic_ds: xr.Dataset, bdy_width: int
+) -> xr.Dataset:
+    """Open `met_em` file, derive WRF `p_rho`, and extract `bdy_width`-wide boundary coordinates."""
+    wrf_met_ds = xr.open_dataset(met_fp).set_coords(["XLAT_M", "XLONG_M"])
+    derive_wrf_eta_pressure(wrf_met_ds, wrf_ic_ds)
+    wrf_met_ds = wrf_met_ds.squeeze()
+    wrf_met_ds["p_rho_on_bnd"] = flatten_and_line_up_boundaries(wrf_met_ds.p_rho, bdy_width=bdy_width)
+    wrf_met_ds["boundary_lons"] = flatten_and_line_up_boundaries(wrf_met_ds.XLONG_M, bdy_width=bdy_width)
+    wrf_met_ds["boundary_lats"] = flatten_and_line_up_boundaries(wrf_met_ds.XLAT_M, bdy_width=bdy_width)
+    return wrf_met_ds
+
+
+def _donor_stream_matches_timestamp(donor_stream_ds: xr.Dataset, target_date) -> bool:
+    """Return True if donor slice has no `time` coord or matches `target_date` within 1 s."""
+    if "time" not in donor_stream_ds.coords:
+        return True
+    raw_t = np.asarray(donor_stream_ds.time.values).reshape(-1)[0]
+    ts_donor = pd.Timestamp(raw_t).tz_localize(None)
+    ts_target = pd.Timestamp(target_date).tz_localize(None)
+    return abs(ts_donor - ts_target) < pd.Timedelta(seconds=1)
+
+
+def _interpolate_rule_on_boundary(
+    adapter,
+    resolved_stream: str,
+    donor_stream_ds: xr.Dataset,
+    resolved_key: str,
+    rule_vo: dict[str, Any],
+    wrf_met_ds: xr.Dataset,
+    ctx,
+) -> xr.DataArray:
+    """Horizontally + vertically interpolate one donor variable onto WRF boundary and scale."""
+    donor_p_rho_hi_da = adapter.get_stream_pressure(
+        resolved_stream, donor_stream_ds, wrf_met_ds, ctx, is_boundary=True
+    )
+    donor_var_da = donor_stream_ds[resolved_key].load()
+    donor_var_hi_da = hor_interpolate_3d_field_on_wrf_boundary(donor_var_da, wrf_met_ds)
+    donor_var_hvi_da = ver_interpolate_3d_field_on_wrf_boundary(
+        donor_var_hi_da, donor_p_rho_hi_da, wrf_met_ds.p_rho_on_bnd
+    )
+    return donor_var_hvi_da * float(rule_vo["wrf_multiplier"]) * float(rule_vo["wrf_exponent"])
+
+
+def _update_trailing_bc_tendency(
+    *,
+    adapter,
+    mappings,
+    last_date,
+    last_time_index: int,
+    delta_t: float,
+    bdy_width: int,
+    updated_wrf_keys: list[str],
+    wrfbdy_f,
+    wrf_ic_ds: xr.Dataset,
+    wrf_met_dir: Path,
+    wrf_met_files_name_template: str,
+    wrf_met_files_date_format: str,
+) -> None:
+    """Compute final-step BC tendencies `(B[t_next] - B[t_last]) / dt` when `t_next` donor & met exist."""
+    if not updated_wrf_keys or delta_t <= 0:
+        return
+
+    t_next = last_date + timedelta(seconds=delta_t)
+    met_file_name = get_met_file_by_time(t_next.strftime(wrf_met_files_date_format), wrf_met_files_name_template)
+    met_next_fp = os.path.join(str(wrf_met_dir), met_file_name)
+    if not os.path.exists(met_next_fp):
+        print(f"\t[INFO] Trailing met_em {met_next_fp} not found; keeping zero tendency at final BC step.")
+        return
+
+    active_streams = list(dict.fromkeys(m.output_stream for m in mappings))
+    sel_method = "nearest" if adapter.source_name == "cams" else None
+    try:
+        ctx_next = adapter.prepare_date_context(t_next, sel_method=sel_method, active_streams=active_streams)
+    except (FileNotFoundError, KeyError) as exc:
+        print(f"\t[INFO] Trailing donor data for {t_next} unavailable ({exc}); keeping zero tendency at final BC step.")
+        return
+
+    wrf_met_next_ds = _open_met_with_boundary_coords(met_next_fp, wrf_ic_ds, bdy_width)
+    updated_set = set(updated_wrf_keys)
+    next_bdy: dict[str, dict[str, np.ndarray]] = {}
+    try:
+        for mapping in mappings:
+            for rule_vo in parse_mapping_rule(mapping.mapping_rule_str):
+                donor_key = str(rule_vo["merra_key"])
+                wrf_key = str(rule_vo["wrf_key"])
+                if wrf_key not in updated_set or wrf_key + "_BXS" not in wrfbdy_f.variables:
+                    continue
+
+                resolved_stream, donor_stream_ds, resolved_key = adapter.resolve_variable(
+                    mapping.output_stream, donor_key, wrf_key, ctx_next
+                )
+                if donor_stream_ds is None or resolved_stream is None or resolved_key is None:
+                    continue
+                if not _donor_stream_matches_timestamp(donor_stream_ds, t_next):
+                    continue
+
+                increment_on_bnd_da = _interpolate_rule_on_boundary(
+                    adapter, resolved_stream, donor_stream_ds, resolved_key, rule_vo, wrf_met_next_ds, ctx_next
+                )
+                bdy_arrays = unravel_boundary_to_wrfbdy_dict(increment_on_bnd_da, wrf_met_next_ds, bdy_width=bdy_width)
+                if wrf_key not in next_bdy:
+                    next_bdy[wrf_key] = bdy_arrays
+                else:
+                    for sfx, arr in bdy_arrays.items():
+                        next_bdy[wrf_key][sfx] = next_bdy[wrf_key][sfx] + arr
+
+        if next_bdy:
+            print(f"\tUpdating trailing BC tendency at index {last_time_index} using donor {t_next} for: {list(next_bdy)}")
+        for wrf_key, bdy_arrays in next_bdy.items():
+            for sfx_b, sfx_bt in (("_BXS", "_BTXS"), ("_BXE", "_BTXE"), ("_BYS", "_BTYS"), ("_BYE", "_BTYE")):
+                curr_bdy = np.asarray(wrfbdy_f.variables[wrf_key + sfx_b][last_time_index, :])
+                wrfbdy_f.variables[wrf_key + sfx_bt][last_time_index, :] = (bdy_arrays[sfx_b] - curr_bdy) / delta_t
+    finally:
+        adapter.close_context(ctx_next)
+        wrf_met_next_ds.close()
+
+
 def _write_bc_slices(
     *,
     adapter,
@@ -170,11 +291,13 @@ def _write_bc_slices(
     print("\n\nSTART BOUNDARY CONDITIONS")
     print(f"Opening WRF bdy: {wrf_bdy_fp}")
     wrfbdy_f = nc.Dataset(wrf_bdy_fp, "r+")
+    bdy_width = int(wrfbdy_f.dimensions["bdy_width"].size)
     active_streams = list(dict.fromkeys(m.output_stream for m in mappings))
 
     prev_donor_time_val = None
     prev_p_rho_on_bnd = None
     prev_time_index = None
+    prev_date = None
     prev_updated_wrf_keys: list[str] = []
 
     try:
@@ -188,13 +311,7 @@ def _write_bc_slices(
             )
             met_fp = os.path.join(str(wrf_met_dir), met_file_name)
             print(f"\tReading WRF Pressure from: {met_fp}")
-            wrf_met_ds = xr.open_dataset(met_fp).set_coords(["XLAT_M", "XLONG_M"])
-            derive_wrf_eta_pressure(wrf_met_ds, wrf_ic_ds)
-            wrf_met_ds = wrf_met_ds.squeeze()
-
-            wrf_met_ds["p_rho_on_bnd"] = flatten_and_line_up_boundaries(wrf_met_ds.p_rho)
-            wrf_met_ds["boundary_lons"] = flatten_and_line_up_boundaries(wrf_met_ds.XLONG_M)
-            wrf_met_ds["boundary_lats"] = flatten_and_line_up_boundaries(wrf_met_ds.XLAT_M)
+            wrf_met_ds = _open_met_with_boundary_coords(met_fp, wrf_ic_ds, bdy_width)
 
             time_index_in_wrfbdy = wrf_bdy_dates.get_loc(date)
             donor_time_val = adapter.get_time_signature(ctx)
@@ -251,25 +368,13 @@ def _write_bc_slices(
                             if wrf_key not in updated_wrf_keys:
                                 updated_wrf_keys.append(wrf_key)
 
-                            donor_p_rho_hi_da = adapter.get_stream_pressure(
-                                resolved_stream, donor_stream_ds, wrf_met_ds, ctx, is_boundary=True
+                            print(f"\t\tHorizontal & vertical interpolation of {resolved_key} on WRF {bdy_width}-row boundary")
+                            increment_on_bnd_da = _interpolate_rule_on_boundary(
+                                adapter, resolved_stream, donor_stream_ds, resolved_key, rule_vo, wrf_met_ds, ctx
                             )
-                            donor_var_da = donor_stream_ds[resolved_key].load()
-                            print(f"\t\tHorizontal interpolation of {resolved_key} on WRF boundary")
-                            donor_var_hi_da = hor_interpolate_3d_field_on_wrf_boundary(donor_var_da, wrf_met_ds)
-                            print(f"\t\tVertical interpolation of {resolved_key} on WRF boundary")
-                            donor_var_hvi_da = ver_interpolate_3d_field_on_wrf_boundary(
-                                donor_var_hi_da, donor_p_rho_hi_da, wrf_met_ds.p_rho_on_bnd
-                            )
-
                             print(
                                 f"\t\t - Updating wrfbdy: {wrf_key}[{time_index_in_wrfbdy}] += {resolved_key} * "
                                 f"{rule_vo['wrf_multiplier']} * {rule_vo['wrf_exponent']:.1e}"
-                            )
-                            increment_on_bnd_da = (
-                                donor_var_hvi_da
-                                * float(rule_vo["wrf_multiplier"])
-                                * float(rule_vo["wrf_exponent"])
                             )
                             update_boundaries(
                                 increment_on_bnd_da, wrf_met_ds, wrfbdy_f, wrf_key, time_index_in_wrfbdy
@@ -283,11 +388,28 @@ def _write_bc_slices(
                 prev_donor_time_val = donor_time_val
                 prev_p_rho_on_bnd = wrf_met_ds.p_rho_on_bnd.values.copy()
                 prev_time_index = time_index_in_wrfbdy
+                prev_date = date
                 prev_updated_wrf_keys = list(updated_wrf_keys)
                 print("--- %s seconds ---" % (time.time() - start_time))
             finally:
                 adapter.close_context(ctx)
                 wrf_met_ds.close()
+
+        if prev_time_index is not None and prev_date is not None and prev_updated_wrf_keys:
+            _update_trailing_bc_tendency(
+                adapter=adapter,
+                mappings=mappings,
+                last_date=prev_date,
+                last_time_index=prev_time_index,
+                delta_t=delta_t,
+                bdy_width=bdy_width,
+                updated_wrf_keys=prev_updated_wrf_keys,
+                wrfbdy_f=wrfbdy_f,
+                wrf_ic_ds=wrf_ic_ds,
+                wrf_met_dir=wrf_met_dir,
+                wrf_met_files_name_template=wrf_met_files_name_template,
+                wrf_met_files_date_format=wrf_met_files_date_format,
+            )
     finally:
         print(f"Closing {wrf_bdy_fp.name}")
         wrfbdy_f.close()

@@ -268,19 +268,25 @@ def update_tendency_boundaries(wrfbdy_f, name: str, index: int, dt: float) -> No
             wrfbdy_f.variables[name + sfx_bt][index - 1, :] = (bvar[index, :] - bvar[index - 1, :]) / dt
 
 
-def update_boundaries(increment_on_bnd_da: xr.DataArray, wrf_met_ds: xr.Dataset, wrfbdy_f, name: str, index: int) -> None:
-    """Increment WEST/EAST/SOUTH/NORTH boundary arrays across `bdy_width` in `wrfbdy`."""
-    bdy_width = wrfbdy_f.dimensions["bdy_width"].size
-    west, north, east, south = unravel_1d_boundary(increment_on_bnd_da, wrf_met_ds)
-    west = west.transpose("bottom_top", "south_north").expand_dims({"bdy_width": np.arange(bdy_width)})
-    east = east.transpose("bottom_top", "south_north").expand_dims({"bdy_width": np.arange(bdy_width)})
-    south = south.transpose("bottom_top", "west_east").expand_dims({"bdy_width": np.arange(bdy_width)})
-    north = north.transpose("bottom_top", "west_east").expand_dims({"bdy_width": np.arange(bdy_width)})
+def unravel_boundary_to_wrfbdy_dict(
+    increment_on_bnd_da: xr.DataArray, wrf_met_ds: xr.Dataset, bdy_width: int
+) -> dict[str, np.ndarray]:
+    """Unpack interpolated boundary array into `{suffix: array}` in exact `wrfbdy` axis order."""
+    west, north, east, south = unravel_1d_boundary(increment_on_bnd_da, wrf_met_ds, bdy_width=bdy_width)
+    return {
+        "_BXS": np.asarray(west.transpose("bdy_width", "bottom_top", "south_north").values),
+        "_BXE": np.asarray(east.transpose("bdy_width", "bottom_top", "south_north").values),
+        "_BYS": np.asarray(south.transpose("bdy_width", "bottom_top", "west_east").values),
+        "_BYE": np.asarray(north.transpose("bdy_width", "bottom_top", "west_east").values),
+    }
 
-    wrfbdy_f.variables[name + "_BXS"][index, :] = wrfbdy_f.variables[name + "_BXS"][index, :] + west
-    wrfbdy_f.variables[name + "_BXE"][index, :] = wrfbdy_f.variables[name + "_BXE"][index, :] + east
-    wrfbdy_f.variables[name + "_BYS"][index, :] = wrfbdy_f.variables[name + "_BYS"][index, :] + south
-    wrfbdy_f.variables[name + "_BYE"][index, :] = wrfbdy_f.variables[name + "_BYE"][index, :] + north
+
+def update_boundaries(increment_on_bnd_da: xr.DataArray, wrf_met_ds: xr.Dataset, wrfbdy_f, name: str, index: int) -> None:
+    """Increment WEST/EAST/SOUTH/NORTH boundary arrays across full `bdy_width` stencil in `wrfbdy`."""
+    bdy_width = int(wrfbdy_f.dimensions["bdy_width"].size)
+    bdy_arrays = unravel_boundary_to_wrfbdy_dict(increment_on_bnd_da, wrf_met_ds, bdy_width=bdy_width)
+    for sfx, arr in bdy_arrays.items():
+        wrfbdy_f.variables[name + sfx][index, :] = wrfbdy_f.variables[name + sfx][index, :] + arr
 
 
 def get_met_file_by_time(time_str: str, met_em_name_template: str) -> str:
@@ -298,23 +304,90 @@ def is_child_domain_covered_by_parent_domain(parent_domain, child_domain) -> boo
     )
 
 
-def flatten_and_line_up_boundaries(da: xr.DataArray) -> xr.DataArray:
-    """Concatenate WRF West/North/East/South perimeter slices along `boundary_points`."""
-    north = da.isel(south_north=-1).rename({"west_east": "boundary_points"})
-    south = da.isel(south_north=0).rename({"west_east": "boundary_points"})
-    east = da.isel(west_east=-1).rename({"south_north": "boundary_points"})
-    west = da.isel(west_east=0).rename({"south_north": "boundary_points"})
-    return xr.concat([west, north, east, south], dim="boundary_points")
+def flatten_and_line_up_boundaries(da: xr.DataArray, bdy_width: int = 1) -> xr.DataArray:
+    """
+    Concatenate WRF West/North/East/South boundary strips of width `bdy_width` along `boundary_points`.
+
+    Matches WRF `share/module_bc.F:stuff_bdy_new` inward indexing (`bdy=0` outermost -> `bdy=w-1` innermost):
+      - West  (`_BXS`): `west_east = 0 .. w-1`
+      - North (`_BYE`): `south_north = ny-1 .. ny-w` (reversed inward)
+      - East  (`_BXE`): `west_east = nx-1 .. nx-w` (reversed inward)
+      - South (`_BYS`): `south_north = 0 .. w-1`
+    """
+    w = int(bdy_width)
+    ny = int(da.sizes["south_north"])
+    nx = int(da.sizes["west_east"])
+    if w < 1 or w > min(ny, nx):
+        raise ValueError(f"Invalid bdy_width={w} for grid (south_north={ny}, west_east={nx}).")
+
+    leading_dims = tuple(d for d in da.dims if d not in ("south_north", "west_east"))
+    da_t = da.transpose(*leading_dims, "south_north", "west_east")
+    arr = np.asarray(da_t.values)
+    lead_shape = arr.shape[:-2]
+
+    west = np.swapaxes(arr[..., :, :w], -2, -1).reshape((*lead_shape, w * ny))
+    north = arr[..., -w:, :][..., ::-1, :].reshape((*lead_shape, w * nx))
+    east = np.swapaxes(arr[..., :, -w:][..., :, ::-1], -2, -1).reshape((*lead_shape, w * ny))
+    south = arr[..., :w, :].reshape((*lead_shape, w * nx))
+
+    flat = np.concatenate([west, north, east, south], axis=-1)
+    coords = {d: da_t.coords[d] for d in leading_dims if d in da_t.coords}
+    return xr.DataArray(flat, dims=(*leading_dims, "boundary_points"), coords=coords)
 
 
-def unravel_1d_boundary(diag_on_bnd_da: xr.DataArray, wrf_grid_ds: xr.Dataset):
-    """Split a `boundary_points` array back into `(west, north, east, south)` faces."""
-    ny = wrf_grid_ds.sizes["south_north"]
-    nx = wrf_grid_ds.sizes["west_east"]
-    west = diag_on_bnd_da.isel(boundary_points=slice(0, ny)).rename({"boundary_points": "south_north"})
-    north = diag_on_bnd_da.isel(boundary_points=slice(ny, ny + nx)).rename({"boundary_points": "west_east"})
-    east = diag_on_bnd_da.isel(boundary_points=slice(ny + nx, 2 * ny + nx)).rename({"boundary_points": "south_north"})
-    south = diag_on_bnd_da.isel(boundary_points=slice(2 * ny + nx, 2 * ny + 2 * nx)).rename(
-        {"boundary_points": "west_east"}
+def unravel_1d_boundary(
+    diag_on_bnd_da: xr.DataArray, wrf_grid_ds: xr.Dataset, bdy_width: int | None = None
+):
+    """Split a `boundary_points` array back into `(west, north, east, south)` strips with `bdy_width`."""
+    ny = int(wrf_grid_ds.sizes["south_north"])
+    nx = int(wrf_grid_ds.sizes["west_east"])
+    n_bp = int(diag_on_bnd_da.sizes["boundary_points"])
+    perim = 2 * (ny + nx)
+
+    if bdy_width is None:
+        if n_bp < perim or (n_bp % perim) != 0:
+            raise ValueError(
+                f"Cannot infer bdy_width from boundary_points={n_bp} and perimeter 2*(ny+nx)={perim}."
+            )
+        w = n_bp // perim
+    else:
+        w = int(bdy_width)
+        if w < 1 or n_bp != w * perim:
+            raise ValueError(
+                f"Mismatch between bdy_width={w} (expected {w * perim} points) and boundary_points={n_bp}."
+            )
+
+    leading_dims = tuple(d for d in diag_on_bnd_da.dims if d != "boundary_points")
+    da_t = diag_on_bnd_da.transpose(*leading_dims, "boundary_points")
+    arr = np.asarray(da_t.values)
+    lead_shape = arr.shape[:-1]
+    base_coords = {d: da_t.coords[d] for d in leading_dims if d in da_t.coords}
+    bdy_coord = {"bdy_width": np.arange(w)}
+
+    n_y = w * ny
+    n_x = w * nx
+    off_n = n_y
+    off_e = n_y + n_x
+    off_s = 2 * n_y + n_x
+
+    west = xr.DataArray(
+        arr[..., :off_n].reshape((*lead_shape, w, ny)),
+        dims=(*leading_dims, "bdy_width", "south_north"),
+        coords={**base_coords, **bdy_coord},
+    )
+    north = xr.DataArray(
+        arr[..., off_n:off_e].reshape((*lead_shape, w, nx)),
+        dims=(*leading_dims, "bdy_width", "west_east"),
+        coords={**base_coords, **bdy_coord},
+    )
+    east = xr.DataArray(
+        arr[..., off_e:off_s].reshape((*lead_shape, w, ny)),
+        dims=(*leading_dims, "bdy_width", "south_north"),
+        coords={**base_coords, **bdy_coord},
+    )
+    south = xr.DataArray(
+        arr[..., off_s:].reshape((*lead_shape, w, nx)),
+        dims=(*leading_dims, "bdy_width", "west_east"),
+        coords={**base_coords, **bdy_coord},
     )
     return west, north, east, south
