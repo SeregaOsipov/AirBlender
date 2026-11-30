@@ -17,6 +17,7 @@ from airblender.palm_dynamic import generate_palm_dynamic_driver
 from airblender.physics import (
     MADE_MODES_DGS_M,
     MADE_MODES_SIGMAS,
+    WRF_MADE_DENSITIES_KG_M3,
     compute_made_number_factor,
     get_mapping_for_source,
     get_wrf_made_modpar,
@@ -94,7 +95,7 @@ def _make_wrf_grid_and_met(run_dir: Path, met_dir: Path, timestamps: list[str], 
 def test_physics_and_regrid_fixes() -> None:
     print("[Test 1] Physics DSL, EMAC SS_cs bugfix, MADE moment factors, SALSA budgets...")
     emac_rules = get_mapping_for_source("emac")
-    seas_corn = [r for r in emac_rules if r.mapping_rule_str.startswith("corn -> 2.01*[SS_ks]")]
+    seas_corn = [r for r in emac_rules if r.mapping_rule_str.startswith("corn -> 4.004*[SS_ks]")]
     assert len(seas_corn) == 1
     parsed = parse_mapping_rule(seas_corn[0].mapping_rule_str)
     assert [p["merra_key"] for p in parsed] == ["SS_ks", "SS_as", "SS_cs"], f"Unexpected parsed terms: {parsed}"
@@ -108,11 +109,14 @@ def test_physics_and_regrid_fixes() -> None:
     for scheme in ("made_sorgam", "gocart", "gocart_dust", "mosaic_8bin"):
         assert len(get_mapping_for_source("merra2", scheme=scheme)) >= 5
 
-    k_so4 = compute_made_number_factor(1800.0, MADE_MODES_DGS_M[1], MADE_MODES_SIGMAS[1])
-    assert abs(k_so4 - 3.5602e11) / 3.5602e11 < 1e-3
-    so4 = np.array([5.0])
-    m3 = so4 * (1e-6 * 6.0 / math.pi / 1800.0)
-    ac0 = k_so4 * so4
+    k_so4_kg = compute_made_number_factor(1800.0, MADE_MODES_DGS_M[1], MADE_MODES_SIGMAS[1], mass_unit="kg")
+    assert abs(k_so4_kg - 3.560191e17) / 3.560191e17 < 1e-5
+    k_so4_ug = compute_made_number_factor(1800.0, MADE_MODES_DGS_M[1], MADE_MODES_SIGMAS[1], mass_unit="ug")
+    assert abs(k_so4_ug - 3.560191e8) / 3.560191e8 < 1e-5
+    so4_kg = np.array([5.0e-9])  # [kg_aer / kg_air] -> 5.0 [ug_aer / kg_air]
+    so4_ug = so4_kg * 1.0e9
+    m3 = so4_ug * (1.0e-9 * 6.0 / math.pi / 1800.0)  # WRF f6dpim9 = 1e-9 * 6 / pi
+    ac0 = k_so4_kg * so4_kg
     dgs = get_wrf_made_modpar(MADE_MODES_SIGMAS[1:2], (ac0,), (m3,))
     assert np.allclose(dgs[0], MADE_MODES_DGS_M[1], rtol=1e-12)
 
@@ -226,6 +230,9 @@ def test_unified_cams_merra2_emac_icbc() -> None:
             assert np.allclose(d1.variables["ch4"][0], 1.8058 * 1.1e-6 * 1e6, rtol=1e-4)
             assert np.allclose(d1.variables["ete"][0], 1.032 * 3.0e-8 * 1e6, rtol=1e-4)
             assert np.allclose(d1.variables["macr"][0], 0.413 * 4.0e-8 * 1e6, rtol=1e-4)
+            assert np.allclose(d1.variables["soila"][0], 1.0 * 2.0e-8 * 1e9, rtol=1e-4)
+            assert np.allclose(d1.variables["corn"][0], 1.680 * 2.0e-8 * 1e13, rtol=1e-4)
+            assert np.allclose(db.variables["corn_BXS"][0], 1.680 * 2.0e-8 * 1e13, rtol=1e-4)
             assert "ol2" not in d1.variables
             assert np.allclose(db.variables["o3_BXS"][0], 0.604 * 1e-7 * 1e6, rtol=1e-4)
             assert np.allclose(db.variables["o3_BXS"][1], 0.604 * 2e-7 * 1e6, rtol=1e-4)
@@ -280,9 +287,13 @@ def test_unified_cams_merra2_emac_icbc() -> None:
             do_bc=True,
             zero_out_first=True,
         )
-        with Dataset(wrf_m2 / "wrfinput_d01", "r") as dm:
+        with Dataset(wrf_m2 / "wrfinput_d01", "r") as dm, Dataset(wrf_m2 / "wrfbdy_d01", "r") as dmb:
             assert np.allclose(dm.variables["so4aj"][0], 3.0, rtol=1e-4)
+            assert np.allclose(dm.variables["ac0"][0], 3.560 * 3.0e-9 * 1e17, rtol=1e-4)
+            assert np.allclose(dmb.variables["ac0_BXS"][0], 3.560 * 3.0e-9 * 1e17, rtol=1e-4)
             assert np.allclose(dm.variables["soila"][0], 10.0, rtol=1e-4)
+            assert np.allclose(dm.variables["corn"][0], 1.680 * 1.0e-8 * 1e13, rtol=1e-4)
+            assert np.allclose(dmb.variables["corn_BXS"][0], 1.680 * 1.0e-8 * 1e13, rtol=1e-4)
             assert np.allclose(dm.variables["o3"][0], 0.604 * 5.0e-8 * 1e6, rtol=1e-4)
 
         # --- C. EMAC (0..360 lon shift + pressure rename) ---
@@ -326,9 +337,10 @@ def test_unified_cams_merra2_emac_icbc() -> None:
             do_bc=True,
             zero_out_first=True,
         )
-        with Dataset(wrf_emac / "wrfinput_d01", "r") as de:
+        with Dataset(wrf_emac / "wrfinput_d01", "r") as de, Dataset(wrf_emac / "wrfbdy_d01", "r") as deb:
             assert np.allclose(de.variables["seas"][0], 2.017 * 1e-8 * 1e9, rtol=1e-4)
-            assert np.allclose(de.variables["corn"][0], 2.01 * 1e-8 * 1e7, rtol=1e-4)
+            assert np.allclose(de.variables["corn"][0], 4.004 * 1e-8 * 1e13, rtol=1e-4)
+            assert np.allclose(deb.variables["corn_BXS"][0], 4.004 * 1e-8 * 1e13, rtol=1e-4)
     print("  -> Test 2 PASSED.")
 
 
@@ -1270,6 +1282,88 @@ def test_vectorized_wrf_regrid_and_bilinear_cache() -> None:
     print("  -> Test 9 PASSED.")
 
 
+def test_made_and_mosaic_modal_diameter_invariants() -> None:
+    print("[Test 10] MADE/SORGAM & MOSAIC-8bin physical modal diameter invariants...")
+    f6dpim9 = 1.0e-9 * 6.0 / math.pi  # WRF-Chem module_data_sorgam.F [m^3_aer / ug_aer]
+
+    def _density_for_mass_var(wrf_mass_var: str) -> float:
+        for prefix, rho in WRF_MADE_DENSITIES_KG_M3.items():
+            if wrf_mass_var.startswith(prefix):
+                return rho
+        raise KeyError(f"Missing WRF MADE density for {wrf_mass_var}")
+
+    def _mode_idx(wrf_key: str) -> int:
+        if wrf_key == "nu0" or wrf_key.endswith("i"):
+            return 0
+        if wrf_key == "ac0" or wrf_key.endswith("j"):
+            return 1
+        return 2
+
+    def _is_aerosol_mass_var(wk: str) -> bool:
+        if wk in ("soila", "seas", "antha"):
+            return True
+        return (wk.endswith("i") or wk.endswith("j")) and any(wk.startswith(p) for p in WRF_MADE_DENSITIES_KG_M3)
+
+    # 1. Every aerosol rule in CAMS, MERRA-2 (made_sorgam), and EMAC must recover exact MADE d_g
+    checked_pairs = 0
+    for source in ("cams", "merra2", "emac"):
+        rules = get_mapping_for_source(source, scheme="made_sorgam")
+        terms = []
+        for item in rules:
+            for t in parse_mapping_rule(item.mapping_rule_str):
+                terms.append((t["wrf_key"], t["merra_key"], float(t["wrf_multiplier"]) * float(t["wrf_exponent"])))
+
+        mass_terms = {(wk, dk): c for wk, dk, c in terms if _is_aerosol_mass_var(wk)}
+        num_terms = {(wk, dk): c for wk, dk, c in terms if wk in ("nu0", "ac0", "corn")}
+        assert mass_terms, f"Expected aerosol mass rules for {source}"
+
+        for (wk_mass, dk), c_mass in mass_terms.items():
+            mi = _mode_idx(wk_mass)
+            wk_num = ("nu0", "ac0", "corn")[mi]
+            assert (wk_num, dk) in num_terms, f"Missing number rule {wk_num} for donor {dk} ({source})"
+            c_num = num_terms[(wk_num, dk)]
+            rho = _density_for_mass_var(wk_mass)
+
+            donor_val = 2.5e-8
+            wrf_mass_ug_kg = c_mass * donor_val
+            wrf_num_kg = c_num * donor_val
+            m3_kg = (f6dpim9 / rho) * wrf_mass_ug_kg
+            dg = float(get_wrf_made_modpar([MADE_MODES_SIGMAS[mi]], [np.array([wrf_num_kg])], [np.array([m3_kg])])[0][0])
+            expected_dg = MADE_MODES_DGS_M[mi]
+            assert abs(dg - expected_dg) / expected_dg < 1e-3, (
+                f"{source} {wk_num}/{wk_mass} ({dk}): dg={dg*1e6:.4f} um != {expected_dg*1e6:.4f} um"
+            )
+            checked_pairs += 1
+
+    assert checked_pairs >= 50
+
+    # 2. Every dust bin (02..08) in MERRA-2 MOSAIC-8bin must yield d_vol inside [d_lo, d_hi]
+    mosaic_rules = get_mapping_for_source("merra2", scheme="mosaic_8bin")
+    mosaic_terms = {
+        (t["wrf_key"], t["merra_key"]): float(t["wrf_multiplier"]) * float(t["wrf_exponent"])
+        for item in mosaic_rules
+        for t in parse_mapping_rule(item.mapping_rule_str)
+    }
+    # WRF MOSAIC 8 bin bounds [um]: 0.0390625 * 2^(k-1) .. 0.0390625 * 2^k
+    rho_oin = 2600.0
+    for bin_idx in range(2, 9):
+        d_lo_um = 0.0390625 * (2 ** (bin_idx - 1))
+        d_hi_um = 0.0390625 * (2 ** bin_idx)
+        oin_key = f"oin_a0{bin_idx}"
+        num_key = f"num_a0{bin_idx}"
+        donors = [dk for (wk, dk) in mosaic_terms if wk == oin_key]
+        assert donors, f"Missing donors for {oin_key}"
+        for dk in donors:
+            c_mass_ug_per_kg_donor = mosaic_terms[(oin_key, dk)]  # [ug/kg] per [kg/kg] = 1e9 * frac
+            c_num_per_kg_donor = mosaic_terms[(num_key, dk)]      # [#/kg] per [kg/kg]
+            m_kg_per_kg_donor = c_mass_ug_per_kg_donor * 1.0e-9
+            d_vol_um = ((m_kg_per_kg_donor / (rho_oin * (math.pi / 6.0) * c_num_per_kg_donor)) ** (1.0 / 3.0)) * 1.0e6
+            assert d_lo_um <= d_vol_um <= d_hi_um, (
+                f"MOSAIC bin {bin_idx} ({dk}): d_vol={d_vol_um:.4f} um outside [{d_lo_um:.4f}, {d_hi_um:.4f}]"
+            )
+    print(f"  -> Test 10 PASSED ({checked_pairs} MADE pairs + 7 MOSAIC bins verified).")
+
+
 def main() -> None:
     print("=" * 68)
     print(" Running AirBlender Verification Suite")
@@ -1283,6 +1377,7 @@ def main() -> None:
     test_mixed_grid_wps_and_cams2icon()
     test_cams_error_classification_and_circuit_breaker()
     test_vectorized_wrf_regrid_and_bilinear_cache()
+    test_made_and_mosaic_modal_diameter_invariants()
     print("=" * 68)
     print(" ALL AIRBLENDER CHECKS PASSED (100% OK)")
     print("=" * 68)

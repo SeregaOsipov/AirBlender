@@ -1681,33 +1681,63 @@ def run_task(
             if abort_event is not None and abort_event.is_set():
                 raise RuntimeError("Task cancelled after fatal CAMS pipeline error")
 
-            is_ghg_task = task.get("collection") == "cams-global-greenhouse-gas-forecasts"
-            ghg_poll_deadline_utc = None
+            collection = task.get("collection", "cams-global-atmospheric-composition-forecasts")
+            is_ghg_task = collection == "cams-global-greenhouse-gas-forecasts"
+            is_main_cams_fc = (
+                collection == "cams-global-atmospheric-composition-forecasts"
+                and str(getattr(args, "type", "forecast")).lower() == "forecast"
+            )
+            pub_wait_cfg = None
             if is_ghg_task:
+                pub_wait_cfg = (
+                    "GHG-WAIT",
+                    "ADS GHG",
+                    float(os.environ.get("CAMS_GHG_PUBLISH_DELAY_HOURS", "13.5")),
+                    18.0,
+                    600.0,
+                    300.0,
+                    0,
+                )
+            elif is_main_cams_fc:
+                init_hh = int(str(getattr(args, "time", "00:00")).split(":")[0] or 0)
+                pub_wait_cfg = (
+                    "CAMS-WAIT",
+                    "ADS CAMS",
+                    float(os.environ.get("CAMS_PUBLISH_DELAY_HOURS", "10.0")),
+                    15.0,
+                    300.0,
+                    180.0,
+                    init_hh,
+                )
+
+            poll_deadline_utc = None
+            if pub_wait_cfg is not None:
+                wait_tag, wait_label, delay_h, max_poll_h, _, sleep_cap_s, init_hh = pub_wait_cfg
                 try:
-                    ghg_init_utc = dt.datetime.strptime(task["date_str"], "%Y%m%d").replace(tzinfo=dt.timezone.utc)
-                    ghg_delay_h = float(os.environ.get("CAMS_GHG_PUBLISH_DELAY_HOURS", "13.5"))
-                    ghg_ready_utc = ghg_init_utc + dt.timedelta(hours=ghg_delay_h)
-                    ghg_poll_deadline_utc = ghg_init_utc + dt.timedelta(hours=18.0)
+                    base_init_utc = dt.datetime.strptime(task["date_str"], "%Y%m%d").replace(
+                        tzinfo=dt.timezone.utc
+                    ) + dt.timedelta(hours=init_hh)
+                    ready_utc = base_init_utc + dt.timedelta(hours=delay_h)
+                    poll_deadline_utc = base_init_utc + dt.timedelta(hours=max_poll_h)
                     now_utc = dt.datetime.now(dt.timezone.utc)
-                    if now_utc < ghg_ready_utc:
-                        wait_sec = (ghg_ready_utc - now_utc).total_seconds()
+                    if now_utc < ready_utc:
+                        wait_sec = (ready_utc - now_utc).total_seconds()
                         log_msg(
-                            f"[GHG-WAIT] {task['name']} | Waiting {wait_sec / 60.0:.1f}m until expected ADS GHG "
-                            f"publication window ({ghg_ready_utc:%Y-%m-%d %H:%M} UTC)..."
+                            f"[{wait_tag}] {task['name']} | Waiting {wait_sec / 60.0:.1f}m until expected {wait_label} "
+                            f"publication window ({ready_utc:%Y-%m-%d %H:%M} UTC)..."
                         )
                         while True:
-                            rem = (ghg_ready_utc - dt.datetime.now(dt.timezone.utc)).total_seconds()
+                            rem = (ready_utc - dt.datetime.now(dt.timezone.utc)).total_seconds()
                             if rem <= 0:
                                 break
-                            sleep_s = min(300.0, rem)
+                            sleep_s = min(sleep_cap_s, rem)
                             if abort_event is not None:
                                 if abort_event.wait(sleep_s):
                                     raise RuntimeError("Task cancelled after fatal CAMS pipeline error")
                             else:
                                 time.sleep(sleep_s)
                 except ValueError:
-                    ghg_poll_deadline_utc = None
+                    poll_deadline_utc = None
 
             log_msg(
                 f"[SUBMITTED] {task['name']} | format={task['format']} | fields={task['num_fields']} | "
@@ -1750,19 +1780,20 @@ def run_task(
                     if is_fatal:
                         if (
                             err_cat == "bad_request"
-                            and is_ghg_task
-                            and ghg_poll_deadline_utc is not None
-                            and dt.datetime.now(dt.timezone.utc) < ghg_poll_deadline_utc
+                            and pub_wait_cfg is not None
+                            and poll_deadline_utc is not None
+                            and dt.datetime.now(dt.timezone.utc) < poll_deadline_utc
                         ):
+                            wait_tag, wait_label, _, _, poll_step_s, _, _ = pub_wait_cfg
                             log_msg(
-                                f"[GHG-WAIT] {task['name']} | ADS GHG not yet published in catalogue "
-                                f"(HTTP 400); polling again in 600s..."
+                                f"[{wait_tag}] {task['name']} | {wait_label} not yet published in catalogue "
+                                f"(HTTP 400); polling again in {int(poll_step_s)}s..."
                             )
                             if abort_event is not None:
-                                if abort_event.wait(600.0):
+                                if abort_event.wait(poll_step_s):
                                     raise RuntimeError("Task cancelled after fatal CAMS pipeline error")
                             else:
-                                time.sleep(600.0)
+                                time.sleep(poll_step_s)
                             c = reset_thread_cds_client()
                             continue
                         if status_tracker is not None:

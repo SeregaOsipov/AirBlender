@@ -10,6 +10,7 @@ from airblender.physics.sectional_to_modal import (
     DRY_AIR_MOLAR_MASS_G_MOL,
     MADE_MODES_DGS_M,
     MADE_MODES_SIGMAS,
+    WRF_MADE_DENSITIES_KG_M3,
     compute_made_number_factor,
     get_wrf_made_modpar,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "IcBcMappingItem",
     "MADE_MODES_DGS_M",
     "MADE_MODES_SIGMAS",
+    "WRF_MADE_DENSITIES_KG_M3",
     "compute_made_number_factor",
     "get_cams2wrf_mapping",
     "get_emac2wrf_mapping",

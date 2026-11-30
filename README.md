@@ -14,7 +14,7 @@ It is a standalone, `pip`-installable Python package.
 | :--- | :--- | :--- |
 | **`cams2wrf`** (`airblender.wrf_icbc`) | ECMWF CAMS $\rightarrow$ WRF-Chem | Reactive trace gases covering both **RACM (`chem_opt=100`)** and **RADM2 (`chem_opt=106`)** (`c2h4` mapped to both `ete` and `ol2`, plus `macr <- 0.413*[ispd]`, `op1 <- 0.603*[ch3ooh]`, `aco3 <- 0.386*[c2o3]`), `MADE/SORGAM + GOCART` aerosols (including CAMS Cy49r1 `aermr01` `0.03–0.5 µm` with pre-`2026-05-12` `0.03–0.55 µm` fallback), and mixed-grid `0.1°` CAMS GHG (`co2`, `ch4` with `ml` `ch4_c` fallback). Supports multiple nested `wrfinput_d0*` + `wrfbdy_d01` using vectorized log-P vertical plans (`_build_or_get_vert_plan`, `_ver_interpolate_edge_clamped`, monotone non-negative profiles eliminating cubic-spline undershoots) and cached bilinear horizontal weights (`_get_cached_bilinear_weights`, `hor_interpolate_array_on_points`), delivering a **4.12x `cams2wrf` speedup** (`540.6s -> 131.3s`) with identical-step BC reuse. |
 | **`merra2wrf`** (`airblender.wrf_icbc`) | NASA MERRA-2 $\rightarrow$ WRF-Chem | `PL` + `DELP` fallback hybrid pressure reconstruction, `VVV` naming support, selectable WRF schemes (`made_sorgam`, `gocart`, `gocart_dust`, `mosaic_8bin`), full `CAMS2WRF` parity (stream caching + BC array reuse). |
-| **`emac2wrf`** (`airblender.wrf_icbc`) | EMAC / MESSy $\rightarrow$ WRF-Chem | Log-normal 4-mode (`ns, ks, as, cs`) $\rightarrow$ MADE/SORGAM 3-mode (`nu0/ai`, `ac0/aj`, `corn`) moment mapping, `[0, 360) -> [-180, 180)` longitude shifting, glob restart handling, and strict DSL syntax checking (including fixed `2.01*[SS_cs]` rule). |
+| **`emac2wrf`** (`airblender.wrf_icbc`) | EMAC / MESSy $\rightarrow$ WRF-Chem | Log-normal 4-mode (`ns, ks, as, cs`) $\rightarrow$ MADE/SORGAM 3-mode (`nu0/ai`, `ac0/aj`, `corn`) moment mapping (including molar-mass-consistent `nu0`/`ac0`/`corn` MADE rules aligned with WRF dry densities), `[0, 360) -> [-180, 180)` longitude shifting, glob restart handling, and strict DSL syntax checking. |
 | **`cams2wps`** (`airblender.cams2wps`) | ECMWF IFS / CAMS $\rightarrow$ WPS | Direct Fortran unformatted WPS v5 intermediate generator (`FILE:YYYY-MM-DD_HH`) supporting independent mixed-resolution `sfc` (`0.08°` MARS IFS, `0.1°` OpenData S3, or `0.4°` CAMS) + 137-level `ml` (`0.08°` or `0.4°`) NetCDFs, exact UTC slice lookup, coastal land/sea mask infill (`_infill_2d_by_mask`), Tetens 2 m `d2m -> SPECHUMD`, 4-layer soil (`stl1..4`, `swvl1..4`, or external OpenData soil NetCDF), `sp` alignment onto the `ml` grid, `GRIB_pv` `(a_k, b_k)` midpoint pressures, atomic `.tmp` writes, and up-to-date slice skipping. |
 | **`cams2icon`** (`airblender.icon_icbc`) | ECMWF IFS / CAMS $\rightarrow$ ICON-ART | Pure-Python ICON-ART coupler (`prepare_icon_ic`, `prepare_icon_latbc`, `prepare_icon_edgar_emissions`, zero `cdo`/`nco`/`wgrib2` runtime dependency) across independent `met_sfc`, `met_ml`, `chem_ml`, and `chem_ghg` donor grids. Generates `ifs2icon_R2Bxx_DOMxx.nc` (with TERRA SMI conversion via `soil_water_to_smi`), HWSD 14-class `ART_STY_*`, 3-mode mineral dust `ART_IAE_*` (`dusta..c` + `numb_dusta..c` via `dust_mass_to_number`), passive tracer `ART_ICE_*` (`TRSO2, TRNO2, TRO3, TRCO, TRCO2, TRCH4`), EDGAR `emi_so2`/`emi_nox`, and 3-hourly `latbc/lbc_*.nc` on 90 SLEVE levels (`compute_icon_sleve_heights`). |
 | **`wrf2palm`** (`airblender.palm_dynamic`) | WRF-Chem $\rightarrow$ PALM-4U | Generates `PIDS_DYNAMIC` (`_dynamic`) NetCDF-4 for urban microscale domains (`100 m` SLUrb / `10 m` LES) with `d02 -> d01` parent fallback, LCC projection + wind rotation, `PALM-meteo` (`universal`) barometric surface-layer pressure adaptation, optional lossless `zlib` compression (`chemistry.dynamic_complevel` / `io.dynamic_complevel`), and selectable `chemistry.palm_mode`: `meteorology` (`31` fields), `phstatp` (`55` fields), **`phstatp-salsa`** (`115` fields: mass-conserving `1..7` species subsets from `['SO4', 'OC', 'BC', 'DU', 'SS', 'NO', 'NH']` $\times$ 10-bin sectional WRF–SALSA remapping via `_reduce_salsa_mass_components`, prioritizing hygroscopic `'SO4' -> 'OC' -> 'SS'` lump targets so `'DU'` stays clean and shrinking `PIDS_DYNAMIC` `2.6×–3.1×` under `['DU', 'SO4']` / `['DU', 'SS', 'SO4']`, `antha` excluded under `absolute_mass_number_v1`), and `legacy_3spec` (`97` fields). |
@@ -59,9 +59,11 @@ AirBlender/
 ├── cams2wrf_main.py                  # Backwards-compatible CLI wrapper
 ├── merra2wrf_main.py                 # Backwards-compatible CLI wrapper
 ├── emac2wrf_main.py                  # Backwards-compatible CLI wrapper
+├── auxiliary/
+│   └── aerosol_parameters_for_MADE_IC_BC.py  # Unit-tracked derivation & round-trip check for MADE IC/BC rules
 ├── scripts/merra2/                   # Legacy MERRA-2 wget shell scripts & README
 └── tests/
-    └── test_airblender.py            # Synthetic & performance verification suite (Tests 1–9)
+    └── test_airblender.py            # Synthetic & performance verification suite (Tests 1–10)
 ```
 
 ---
@@ -233,9 +235,10 @@ palm_summary = generate_palm_dynamic_driver(
 
 ## Verification
 
-Run the synthetic verification suite (Tests 1–8 covering physics DSL, RACM/RADM2 `ete`/`macr`/`op1`/`aco3` mappings, `SS_cs` bugfix, MADE moment factors, SALSA mass/number conservation, CAMS/MERRA-2/EMAC IC/BC injection, mixed-grid `cams2wps`, `wrf2palm` `meteorology`/`phstatp`/`phstatp-salsa`, `airblender.fetch` request chunking & `41`-task `--stream_daily`, `DynamicsResolver` multi-provider fallback & OpenData S3 mock, `cams2icon` pure-Python IC/ART/LatBC generation, Cy49r1 sea-salt rename, fail-fast circuit breaker, and atomic `cams_status.json`):
+Run the synthetic verification suite (Tests 1–10 covering physics DSL, RACM/RADM2 `ete`/`macr`/`op1`/`aco3` mappings, `SS_cs` bugfix, MADE/SORGAM & MOSAIC-8bin modal diameter invariants, SALSA mass/number conservation, CAMS/MERRA-2/EMAC IC/BC injection, mixed-grid `cams2wps`, `wrf2palm` `meteorology`/`phstatp`/`phstatp-salsa`, `airblender.fetch` request chunking & `41`-task `--stream_daily`, `DynamicsResolver` multi-provider fallback & OpenData S3 mock, `cams2icon` pure-Python IC/ART/LatBC generation, Cy49r1 sea-salt rename, fail-fast circuit breaker, and atomic `cams_status.json`), as well as `auxiliary/aerosol_parameters_for_MADE_IC_BC.py` for unit-tracked MADE coefficient derivation:
 
 ```bash
+python auxiliary/aerosol_parameters_for_MADE_IC_BC.py
 python tests/test_airblender.py
 ```
 
