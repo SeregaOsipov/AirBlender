@@ -1156,7 +1156,8 @@ def test_cams_error_classification_and_circuit_breaker() -> None:
     assert classify_cams_error(RuntimeError("403 Client Error: Forbidden: required licences not accepted")) == (True, "auth_or_license")
     assert classify_cams_error(RuntimeError("401 Client Error: Unauthorized")) == (True, "auth_or_license")
     assert classify_cams_error(RuntimeError("400 Client Error: Bad Request")) == (True, "bad_request")
-    assert classify_cams_error(RuntimeError("400 Client Error: Bad Request\nThe job has failed\nMarsRuntimeError: Last error is -43")) == (False, "transient_backend")
+    assert classify_cams_error(RuntimeError("400 Client Error: Bad Request\nThe job has failed\nMarsRuntimeError: Last error is -43")) == (False, "upstream_incomplete")
+    assert classify_cams_error(RuntimeError("503 Server Error: Service Unavailable")) == (False, "transient_backend")
 
     # 8c. Fail-fast circuit breaker on 403 + atomic cams_status.json
     calls = {"n": 0}
@@ -1501,6 +1502,184 @@ def test_five_point_bdy_stencil_and_trailing_tendency() -> None:
     print("  -> Test 11 PASSED.")
 
 
+def test_cams_canary_pacing_and_ghg_fallback() -> None:
+    print("[Test 12] CAMS canary probe, ADS submission gate, upstream_incomplete wait, & GHG soft-fallback...")
+    import argparse
+    import json
+    import sys
+    import time as _t
+    import types
+    from unittest.mock import patch
+    import pandas as pd
+
+    from airblender.fetch.cams_forecast import (
+        CamsUpstreamNotReadyError,
+        _AdsSubmissionGate,
+        apply_config_and_defaults,
+        check_and_flush_horizons,
+        classify_cams_error,
+        download_cams_forecast,
+        generate_tasks,
+        run_cams_canary_probe,
+    )
+
+    # 12a. Extended error classification
+    assert classify_cams_error(RuntimeError("429 Too Many Requests")) == (False, "rate_limited")
+    assert classify_cams_error(RuntimeError("mars - ERROR - Expected 3699, got 1233.")) == (False, "upstream_incomplete")
+
+    # 12b. Submission gate pacing + adaptive circuit breaker
+    gate = _AdsSubmissionGate(max_workers=2, min_submit_interval_sec=0.05)
+    gate.acquire()
+    t_b0 = _t.monotonic()
+    gate.acquire()
+    assert (_t.monotonic() - t_b0) >= 0.045, "Expected inter-submit spacing"
+    gate.release_error("upstream_incomplete", cooldown_sec=0.02)
+    assert gate.effective_limit == 1, f"Expected concurrency drop to 1, got {gate.effective_limit}"
+    gate.release_ok()
+    gate.acquire()
+    gate.release_ok()
+    assert gate.effective_limit == 2, f"Expected recovery to 2 after consecutive OKs, got {gate.effective_limit}"
+
+    # 12c. Canary probe catalogue short-circuit and MARS -43 probe_only exit path
+    with patch("airblender.fetch.cams_forecast.check_ads_catalogue_date", return_value=(False, "2026-11-29", None)):
+        ok_cat, cat_name, _ = run_cams_canary_probe("2026-11-30", ["00:00"], area=[37.0, 41.0, 18.0, 61.0])
+        assert not ok_cat and cat_name == "catalogue_not_published"
+
+    class _FakeMars43Client:
+        def __init__(self, **_kwargs):
+            pass
+        def retrieve(self, _col, req, target):
+            if "surface_pressure" in req.get("variable", []):
+                Path(target).write_bytes(b"GRIB0123456789")
+                return
+            raise RuntimeError("400 Client Error: Bad Request\nMarsRuntimeError: Last error is -43\nExpected 3699, got 1233.")
+
+    fake_cds = types.ModuleType("cdsapi")
+    fake_cds.Client = _FakeMars43Client
+    old_cds = sys.modules.get("cdsapi")
+    sys.modules["cdsapi"] = fake_cds
+    try:
+        with tempfile.TemporaryDirectory(prefix="airblender_probe_") as td:
+            root = Path(td)
+            cams_dir = root / "cams"
+            status_fp = root / "probe_status.json"
+            with patch("airblender.fetch.cams_forecast.check_ads_catalogue_date", return_value=(True, "2026-11-30", None)):
+                raised = False
+                try:
+                    download_cams_forecast(
+                        "2026-11-30",
+                        "2026-11-30",
+                        cams_dir,
+                        cams_type="forecast",
+                        cams_time="00:00",
+                        ghg=True,
+                        stream_daily=True,
+                        probe_only=True,
+                        canary_probe=True,
+                        status_file=status_fp,
+                    )
+                except CamsUpstreamNotReadyError:
+                    raised = True
+                assert raised, "Expected probe_only on MARS -43 to raise CamsUpstreamNotReadyError"
+                st = json.loads(status_fp.read_text(encoding="utf-8"))
+                assert st["state"] == "waiting_upstream"
+    finally:
+        if old_cds is None:
+            sys.modules.pop("cdsapi", None)
+        else:
+            sys.modules["cdsapi"] = old_cds
+
+    # 12d. Soft-timeout GHG fallback preserves existing prev-day GHG, then upgrades when fresh arrives
+    with tempfile.TemporaryDirectory(prefix="airblender_ghg_fb_") as td:
+        cams_dir = Path(td)
+        ns = argparse.Namespace(
+            mode=None,
+            start_date="2026-11-14",
+            end_date="2026-11-14",
+            data_root_folder=str(cams_dir),
+            config=None,
+            format="grib",
+            max_fields=10000,
+            sfc_lt_chunk=None,
+            met_lt_chunk=None,
+            chem_lt_chunk=None,
+            ghg_lt_chunk=None,
+            ghg=True,
+            ghg_only=False,
+            level_chunks=None,
+            max_workers=2,
+            max_retries=2,
+            list_tasks=True,
+            task_index=None,
+            sfc_only=False,
+            force=False,
+            type="forecast",
+            time="00:00",
+            area=None,
+            leadtimes=None,
+            no_split_days=False,
+            stream_daily=True,
+            segment_hours=24,
+            allow_ghg_fallback=True,
+            ghg_soft_timeout_hours=14.5,
+        )
+        apply_config_and_defaults(ns)
+        tasks = generate_tasks(ns)
+        date_spec = tasks[0]["date_spec"]
+
+        # Sentinel prev-day GHG file that fallback flush must NEVER overwrite
+        prev_ghg = cams_dir / "ECMWF-CAMS_ghg_20261114.nc"
+        prev_ghg.write_bytes(b"PREV_DAY_GHG_SENTINEL")
+
+        pv = np.array([2000.0, 50000.0, 0.0, 0.0, 0.4, 1.0], dtype=np.float32)
+        base_dt = pd.Timestamp("2026-11-14T00:00:00")
+
+        def _populate(sub_tasks):
+            for t in sub_tasks:
+                nc_fp = Path(t["output_nc"])
+                marker_fp = Path(t["marker"])
+                nc_fp.parent.mkdir(parents=True, exist_ok=True)
+                marker_fp.parent.mkdir(parents=True, exist_ok=True)
+                lts = [int(x) for x in t["lt_chunk"]]
+                vtimes = np.array([base_dt + pd.Timedelta(hours=h) for h in lts], dtype="datetime64[ns]")
+                name = t["name"]
+                if ":cams_sfc" in name:
+                    ds = xr.Dataset(
+                        data_vars={"t2m": (("forecast_period", "latitude", "longitude"), np.full((len(lts), 2, 2), 300.0, dtype=np.float32))},
+                        coords={"forecast_period": lts, "valid_time": ("forecast_period", vtimes), "latitude": [26.0, 25.0], "longitude": [50.0, 51.0]},
+                    )
+                else:
+                    vname = "u" if ":cams_met" in name else ("c2h4" if ":cams_chemb" in name else ("go3" if ":cams_chema" in name else "co2"))
+                    ds = xr.Dataset(
+                        data_vars={vname: (("forecast_period", "model_level", "latitude", "longitude"), np.full((len(lts), 2, 2, 2), 1.0e-6, dtype=np.float32), {"GRIB_pv": pv})},
+                        coords={"forecast_period": lts, "valid_time": ("forecast_period", vtimes), "model_level": [1, 2], "latitude": [26.0, 25.0], "longitude": [50.0, 51.0]},
+                    )
+                ds.to_netcdf(nc_fp, encoding={"valid_time": {"units": "seconds since 1970-01-01", "dtype": "int64"}})
+                marker_fp.write_text("DONE\n", encoding="utf-8")
+
+        # Populate ONLY core tasks in Bucket 1 (skip cams_ghg_h000_024)
+        h024_core = [t for t in tasks[:9] if ":cams_ghg" not in t["name"]]
+        h024_ghg = [t for t in tasks[:9] if ":cams_ghg" in t["name"]]
+        assert len(h024_ghg) == 1
+        _populate(h024_core)
+        check_and_flush_horizons(date_spec, ns)
+        marker_h24 = cams_dir / ".cams_ready_20261114_h024.done"
+        assert marker_h24.is_file()
+        assert "ghg=fallback" in marker_h24.read_text(encoding="utf-8")
+        assert prev_ghg.read_bytes() == b"PREV_DAY_GHG_SENTINEL", "Prev-day GHG sentinel must stay intact during fallback"
+        assert (cams_dir / "ECMWF-CAMS_sfc_20261114.nc").is_file()
+        assert (cams_dir / "ECMWF-CAMS_ml_20261114.nc").is_file()
+
+        # Now fresh GHG arrives -> check_and_flush_horizons upgrades h024 to fresh
+        _populate(h024_ghg)
+        check_and_flush_horizons(date_spec, ns)
+        assert "ghg=fresh" in marker_h24.read_text(encoding="utf-8")
+        with xr.open_dataset(prev_ghg) as d_ghg:
+            assert "co2" in d_ghg and d_ghg.sizes["forecast_period"] == 8
+
+    print("  -> Test 12 PASSED.")
+
+
 def main() -> None:
     print("=" * 68)
     print(" Running AirBlender Verification Suite")
@@ -1516,6 +1695,7 @@ def main() -> None:
     test_vectorized_wrf_regrid_and_bilinear_cache()
     test_made_and_mosaic_modal_diameter_invariants()
     test_five_point_bdy_stencil_and_trailing_tendency()
+    test_cams_canary_pacing_and_ghg_fallback()
     print("=" * 68)
     print(" ALL AIRBLENDER CHECKS PASSED (100% OK)")
     print("=" * 68)

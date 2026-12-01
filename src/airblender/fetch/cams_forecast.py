@@ -21,11 +21,15 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Sequence
+import urllib.error
+import urllib.request
 import zipfile
 
 os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")
@@ -35,6 +39,13 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 import yaml
+
+
+EX_TEMPFAIL = 75
+
+
+class CamsUpstreamNotReadyError(RuntimeError):
+    """Raised when ECMWF ADS/MARS has not yet published complete data for the cycle."""
 
 
 _PRINT_LOCK = threading.Lock()
@@ -281,6 +292,49 @@ def build_arg_parser(parser: argparse.ArgumentParser | None = None) -> argparse.
         default=None,
         help="Optional path to atomic JSON live status file written throughout execution",
     )
+    parser.add_argument(
+        "--no_canary_probe",
+        dest="canary_probe",
+        action="store_false",
+        default=None,
+        help="Skip pre-queue ADS catalogue & lightweight canary readiness probe",
+    )
+    parser.add_argument(
+        "--probe_only",
+        action="store_true",
+        help="Run ADS catalogue & lightweight canary readiness probe only; exit 75 if upstream incomplete",
+    )
+    parser.add_argument(
+        "--submit_delay_sec",
+        type=float,
+        default=None,
+        help="Minimum pause in seconds between consecutive ADS request submissions (default: 10.0)",
+    )
+    parser.add_argument(
+        "--allow_ghg_fallback",
+        dest="allow_ghg_fallback",
+        action="store_true",
+        default=None,
+        help="Allow horizon flush without fresh GHG once ghg_soft_timeout_hours elapses",
+    )
+    parser.add_argument(
+        "--no_ghg_fallback",
+        dest="allow_ghg_fallback",
+        action="store_false",
+        help="Require fresh GHG before marking any forecast horizon ready",
+    )
+    parser.add_argument(
+        "--ghg_soft_timeout_hours",
+        type=float,
+        default=None,
+        help="Hours after forecast init_dt after which sfc+ml horizons can proceed with GHG fallback (default: 14.5)",
+    )
+    parser.add_argument(
+        "--wait_deadline_hours",
+        type=float,
+        default=None,
+        help="Max hours after forecast init_dt to wait/poll incomplete MARS/ADS data (default: 24.0)",
+    )
     return parser
 
 
@@ -311,10 +365,31 @@ def apply_config_and_defaults(args: argparse.Namespace) -> None:
     args.ghg_lt_chunk = pick(args.ghg_lt_chunk, "cams_ghg_lt_chunk", None)
     args.ghg = bool(pick(args.ghg, "cams_ghg", False))
     args.level_chunks = int(pick(args.level_chunks, "cams_level_chunks", 1))
-    args.max_workers = int(pick(args.max_workers, "cams_max_workers", 5))
-    args.max_retries = int(pick(args.max_retries, "cams_max_retries", 3))
+    args.max_workers = int(pick(args.max_workers, "cams_max_workers", 2))
+    args.max_retries = int(pick(args.max_retries, "cams_max_retries", 5))
     args.stream_daily = bool(pick(getattr(args, "stream_daily", None), "cams_stream_daily", False))
     args.segment_hours = max(3, int(pick(getattr(args, "segment_hours", None), "cams_segment_hours", 24)))
+    default_canary = str(args.type).lower() == "forecast"
+    args.canary_probe = bool(pick(getattr(args, "canary_probe", None), "cams_canary_probe", default_canary))
+    args.probe_only = bool(getattr(args, "probe_only", False))
+    args.submit_delay_sec = float(pick(getattr(args, "submit_delay_sec", None), "cams_submit_delay_sec", 10.0))
+    args.allow_ghg_fallback = bool(pick(getattr(args, "allow_ghg_fallback", None), "cams_ghg_fallback", True))
+    ghg_soft_env = os.environ.get("CAMS_GHG_SOFT_TIMEOUT_HOURS")
+    args.ghg_soft_timeout_hours = float(
+        pick(
+            getattr(args, "ghg_soft_timeout_hours", None),
+            "cams_ghg_soft_timeout_hours",
+            float(ghg_soft_env) if ghg_soft_env is not None else 14.5,
+        )
+    )
+    wait_dead_env = os.environ.get("CAMS_WAIT_DEADLINE_HOURS")
+    args.wait_deadline_hours = float(
+        pick(
+            getattr(args, "wait_deadline_hours", None),
+            "cams_wait_deadline_hours",
+            float(wait_dead_env) if wait_dead_env is not None else 24.0,
+        )
+    )
     if args.leadtimes is None and "cams_leadtimes" in cfg_data and cfg_data["cams_leadtimes"] is not None:
         lt_cfg = cfg_data["cams_leadtimes"]
         args.leadtimes = [str(x) for x in lt_cfg] if isinstance(lt_cfg, list) else [str(lt_cfg)]
@@ -984,9 +1059,12 @@ def generate_tasks(args: argparse.Namespace) -> list[dict]:
         ]
         date_spec = {
             "date_str": date_str,
+            "date_dash": date_dash,
             "temp_raw_dir": temp_raw_dir,
             "temp_extract_dir": temp_extract_dir,
             "all_markers": [],
+            "core_markers": [],
+            "ghg_markers": [],
             "need_sfc": need_sfc,
             "need_ml": need_ml,
             "need_ghg": need_ghg,
@@ -1000,6 +1078,8 @@ def generate_tasks(args: argparse.Namespace) -> list[dict]:
 
         if stream_daily:
             cum_markers: list[str] = []
+            cum_core_markers: list[str] = []
+            cum_ghg_markers: list[str] = []
             cum_met_by_lvl: list[list[str]] = [[] for _ in range(len(met_lvl_chunks))] if need_ml else []
             cum_chem_groups_by_lvl: list[list[list[str]]] = [
                 [[] for _ in range(len(gc[0]))] if need_ml else []
@@ -1025,8 +1105,10 @@ def generate_tasks(args: argparse.Namespace) -> list[dict]:
                         )
                         task["horizon_h"] = bound_h
                         date_spec["all_markers"].append(marker_fp)
+                        date_spec["core_markers"].append(marker_fp)
                         date_spec["sfc_nc_files"].append(nc_fp)
                         cum_markers.append(marker_fp)
+                        cum_core_markers.append(marker_fp)
                         tasks.append(task)
 
                 if need_ml:
@@ -1060,8 +1142,10 @@ def generate_tasks(args: argparse.Namespace) -> list[dict]:
                             )
                             task["horizon_h"] = bound_h
                             date_spec["all_markers"].append(marker_fp)
+                            date_spec["core_markers"].append(marker_fp)
                             date_spec["met_nc_by_lvl"][l_idx].append(nc_fp)
                             cum_markers.append(marker_fp)
+                            cum_core_markers.append(marker_fp)
                             cum_met_by_lvl[l_idx].append(nc_fp)
                             tasks.append(task)
 
@@ -1099,8 +1183,10 @@ def generate_tasks(args: argparse.Namespace) -> list[dict]:
                                 )
                                 task["horizon_h"] = bound_h
                                 date_spec["all_markers"].append(marker_fp)
+                                date_spec["core_markers"].append(marker_fp)
                                 date_spec["chem_groups_nc_by_lvl"][g_idx][l_idx].append(nc_fp)
                                 cum_markers.append(marker_fp)
+                                cum_core_markers.append(marker_fp)
                                 cum_chem_groups_by_lvl[g_idx][l_idx].append(nc_fp)
                                 tasks.append(task)
 
@@ -1135,8 +1221,10 @@ def generate_tasks(args: argparse.Namespace) -> list[dict]:
                             )
                             task["horizon_h"] = bound_h
                             date_spec["all_markers"].append(marker_fp)
+                            date_spec["ghg_markers"].append(marker_fp)
                             date_spec["ghg_nc_by_lvl"][l_idx].append(nc_fp)
                             cum_markers.append(marker_fp)
+                            cum_ghg_markers.append(marker_fp)
                             cum_ghg_by_lvl[l_idx].append(nc_fp)
                             tasks.append(task)
 
@@ -1145,6 +1233,8 @@ def generate_tasks(args: argparse.Namespace) -> list[dict]:
                         "horizon_h": bound_h,
                         "ready_marker": os.path.join(args.data_root_folder, f".cams_ready_{date_str}_h{bound_h:03d}.done"),
                         "required_markers": list(cum_markers),
+                        "core_markers": list(cum_core_markers),
+                        "ghg_markers": list(cum_ghg_markers),
                         "sfc_nc_files": list(date_spec["sfc_nc_files"]),
                         "met_nc_by_lvl": [list(g) for g in cum_met_by_lvl],
                         "chem_groups_nc_by_lvl": [[list(lv) for lv in grp] for grp in cum_chem_groups_by_lvl],
@@ -1273,7 +1363,9 @@ def classify_cams_error(exc: Exception) -> tuple[bool, str]:
     Classify an ADS exception into `(is_fatal, category)`:
       - `auth_or_license`: HTTP 401/403, missing licence, disabled user, cost limit -> fail fast.
       - `bad_request`: HTTP 400 at submission (without server job failure) -> fail fast.
-      - `transient_backend`: MarsRuntimeError (`Last error is -43`), 429/5xx, network errors -> retryable.
+      - `upstream_incomplete`: MARS `-43`, `Expected X, got Y`, or missing subset -> long-poll retryable.
+      - `rate_limited`: HTTP 429 / rate limit -> cooldown retryable.
+      - `transient_backend`: 5xx, network errors -> retryable.
     """
     msg = str(exc)
     msg_l = msg.lower()
@@ -1290,9 +1382,181 @@ def classify_cams_error(exc: Exception) -> tuple[bool, str]:
         or "cost limits exceeded" in msg_l
     ):
         return True, "auth_or_license"
+    if (
+        "marsruntimeerror" in msg_l
+        or "last error is -43" in msg_l
+        or ("expected " in msg_l and "got " in msg_l)
+        or "no data is available" in msg_l
+        or "the job has failed" in msg_l
+    ):
+        return False, "upstream_incomplete"
+    if status_code == 429 or "429 client error" in msg_l or "too many requests" in msg_l or "rate limit" in msg_l:
+        return False, "rate_limited"
     if is_http_400_error(exc):
         return True, "bad_request"
     return False, "transient_backend"
+
+
+def check_ads_catalogue_date(
+    collection: str,
+    date_dash: str,
+    timeout: float = 10.0,
+) -> tuple[bool, str | None, str | None]:
+    """
+    Query the fast ADS REST collection endpoint (no MARS backend cost) to check whether
+    `date_dash` falls within the collection's published temporal extent.
+    Returns `(is_potentially_available, latest_date_str, warning_msg)`.
+    """
+    url = f"https://ads.atmosphere.copernicus.eu/api/catalogue/v1/collections/{collection}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        intervals = payload.get("extent", {}).get("temporal", {}).get("interval") or []
+        latest_raw = intervals[0][1] if intervals and len(intervals[0]) >= 2 else None
+        latest_date = str(latest_raw)[:10] if latest_raw else None
+        if latest_date and len(latest_date) == 10 and date_dash > latest_date:
+            return False, latest_date, None
+        return True, latest_date, None
+    except Exception as exc:
+        return True, None, str(exc)
+
+
+def run_cams_canary_probe(
+    date_dash: str,
+    times: list[str],
+    area: Sequence[float] | None = None,
+    *,
+    collection: str = "cams-global-atmospheric-composition-forecasts",
+    check_ml: bool = True,
+    client=None,
+) -> tuple[bool, str, str]:
+    """
+    Run a lightweight canary readiness check against ADS before submitting heavy 137-level chunks:
+      1. Fast REST catalogue extent check.
+      2. Tiny step=0 SFC request (14 fields).
+      3. Optional tiny step=0 model_level=["137"] MET+CHEM_A request (16 fields).
+    Returns `(ready, category, detail)`. Re-raises immediately on `auth_or_license` errors.
+    """
+    avail, latest_date, warn_msg = check_ads_catalogue_date(collection, date_dash)
+    if not avail:
+        return False, "catalogue_not_published", f"latest_published={latest_date}"
+    if warn_msg:
+        log_msg(f"[CANARY-WARN] ADS catalogue metadata check skipped ({warn_msg}); proceeding to canary probe.")
+
+    c = client or reset_thread_cds_client()
+    area_list = [float(x) for x in area] if area else None
+    probes: list[tuple[str, dict[str, Any]]] = []
+    sfc_req: dict[str, Any] = {
+        "variable": list(SURFACE_VARS),
+        "date": f"{date_dash}/{date_dash}",
+        "time": list(times),
+        "leadtime_hour": ["0"],
+        "type": "forecast",
+        "data_format": "grib",
+    }
+    if area_list:
+        sfc_req["area"] = area_list
+    probes.append(("sfc_step0", sfc_req))
+
+    if check_ml:
+        ml_req: dict[str, Any] = {
+            "variable": list(UPPER_AIR_VARS) + list(CHEM_GROUP_A[:9]),
+            "model_level": ["137"],
+            "date": f"{date_dash}/{date_dash}",
+            "time": list(times),
+            "leadtime_hour": ["0"],
+            "type": "forecast",
+            "data_format": "grib",
+        }
+        if area_list:
+            ml_req["area"] = area_list
+        probes.append(("ml_lvl137_step0", ml_req))
+
+    for idx, (label, req) in enumerate(probes):
+        if idx > 0:
+            time.sleep(3.0)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix=f"cams_canary_{label}_", suffix=".grib", delete=False) as tf:
+                tmp_path = tf.name
+            c.retrieve(collection, req, tmp_path)
+            if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) <= 0:
+                return False, "upstream_incomplete", f"{label} returned empty GRIB"
+        except Exception as exc:
+            is_fatal, err_cat = classify_cams_error(exc)
+            if err_cat == "auth_or_license":
+                raise
+            return False, err_cat, f"{label}: {str(exc).splitlines()[0][:200]}"
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+    return True, "ok", "sfc+ml canary passed"
+
+
+class _AdsSubmissionGate:
+    """
+    Thread-safe submission rate limiter and adaptive circuit breaker for ADS requests.
+    Enforces spacing between `c.retrieve()` starts and drops effective concurrency to 1
+    with a global cooldown whenever upstream returns MARS `-43` / `429` / `5xx` errors.
+    """
+
+    def __init__(self, max_workers: int, min_submit_interval_sec: float = 10.0) -> None:
+        self._max_workers = max(1, int(max_workers))
+        self._effective_limit = self._max_workers
+        self._min_interval = max(0.0, float(min_submit_interval_sec))
+        self._cond = threading.Condition()
+        self._in_flight = 0
+        self._last_submit_mono = 0.0
+        self._cooldown_until_mono = 0.0
+        self._consecutive_ok = 0
+
+    @property
+    def effective_limit(self) -> int:
+        with self._cond:
+            return self._effective_limit
+
+    def acquire(self, abort_event: threading.Event | None = None) -> None:
+        jitter = random.uniform(0.0, min(2.0, self._min_interval * 0.2)) if self._min_interval > 0 else 0.0
+        with self._cond:
+            while True:
+                if abort_event is not None and abort_event.is_set():
+                    raise RuntimeError("Task cancelled after fatal CAMS pipeline error")
+                now = time.monotonic()
+                wait_cd = max(0.0, self._cooldown_until_mono - now)
+                wait_pace = (
+                    max(0.0, (self._last_submit_mono + self._min_interval + jitter) - now)
+                    if self._last_submit_mono > 0.0 and self._min_interval > 0.0
+                    else 0.0
+                )
+                wait_s = max(wait_cd, wait_pace)
+                if self._in_flight < self._effective_limit and wait_s <= 0.0:
+                    self._in_flight += 1
+                    self._last_submit_mono = now
+                    return
+                timeout_s = 0.2 if self._in_flight >= self._effective_limit else min(0.2, max(0.01, wait_s))
+                self._cond.wait(timeout=timeout_s)
+
+    def release_ok(self) -> None:
+        with self._cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            self._consecutive_ok += 1
+            if self._consecutive_ok >= 2 and self._effective_limit < self._max_workers:
+                self._effective_limit += 1
+                self._consecutive_ok = 0
+            self._cond.notify_all()
+
+    def release_error(self, err_cat: str, cooldown_sec: float = 30.0) -> None:
+        with self._cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            self._consecutive_ok = 0
+            if err_cat in ("upstream_incomplete", "rate_limited", "transient_backend"):
+                self._effective_limit = 1
+                now = time.monotonic()
+                self._cooldown_until_mono = max(self._cooldown_until_mono, now + max(0.0, float(cooldown_sec)))
+            self._cond.notify_all()
 
 
 class _CamsStatusTracker:
@@ -1302,8 +1566,10 @@ class _CamsStatusTracker:
         self._lock = threading.Lock()
         self._paths = [Path(p) for p in status_paths if p]
         self._state = "running"
+        self._status_message: str | None = None
         self._closed = False
         self._ready_horizons: set[int] = set()
+        self._horizon_ghg_mode: dict[int, str] = {}
         self._tasks: dict[str, dict[str, Any]] = {}
         self._horizon_order: list[int] = []
         for t in tasks:
@@ -1319,6 +1585,14 @@ class _CamsStatusTracker:
             }
         self._horizon_order.sort()
         self._write_locked()
+
+    def set_pipeline_state(self, state: str, message: str | None = None) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._state = state
+            self._status_message = message
+            self._write_locked()
 
     def mark_state(
         self,
@@ -1340,18 +1614,22 @@ class _CamsStatusTracker:
                     entry["error"] = str(error).splitlines()[0][:240]
             self._write_locked()
 
-    def mark_horizon_ready(self, horizon_h: int) -> None:
+    def mark_horizon_ready(self, horizon_h: int, ghg_mode: str = "fresh") -> None:
         with self._lock:
             if self._closed:
                 return
-            self._ready_horizons.add(int(horizon_h))
+            hh = int(horizon_h)
+            self._ready_horizons.add(hh)
+            self._horizon_ghg_mode[hh] = ghg_mode
             self._write_locked()
 
-    def finish(self, state: str) -> None:
+    def finish(self, state: str, message: str | None = None) -> None:
         with self._lock:
             if self._closed and self._state == state:
                 return
             self._state = state
+            if message is not None:
+                self._status_message = message
             self._write_locked()
             self._closed = True
 
@@ -1371,17 +1649,18 @@ class _CamsStatusTracker:
         horizons_summary: list[dict[str, Any]] = []
         for hh in self._horizon_order:
             h_entries = [e for e in self._tasks.values() if e["horizon_h"] == hh]
-            horizons_summary.append(
-                {
-                    "horizon_h": hh,
-                    "done": sum(1 for e in h_entries if e["state"] == "completed"),
-                    "total": len(h_entries),
-                    "ready": hh in self._ready_horizons,
-                    "failed": sum(1 for e in h_entries if e["state"] == "failed"),
-                }
-            )
+            h_obj: dict[str, Any] = {
+                "horizon_h": hh,
+                "done": sum(1 for e in h_entries if e["state"] == "completed"),
+                "total": len(h_entries),
+                "ready": hh in self._ready_horizons,
+                "failed": sum(1 for e in h_entries if e["state"] == "failed"),
+            }
+            if hh in self._horizon_ghg_mode:
+                h_obj["ghg_mode"] = self._horizon_ghg_mode[hh]
+            horizons_summary.append(h_obj)
 
-        return {
+        payload: dict[str, Any] = {
             "state": self._state,
             "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "counts": counts,
@@ -1389,6 +1668,9 @@ class _CamsStatusTracker:
             "active_tasks": active_tasks[:12],
             "failed_tasks": failed_tasks,
         }
+        if self._status_message:
+            payload["status_message"] = self._status_message
+        return payload
 
     def _write_locked(self) -> None:
         if not self._paths:
@@ -1516,55 +1798,131 @@ def check_and_flush_horizons(
     date_spec: dict,
     args: argparse.Namespace,
     status_tracker: _CamsStatusTracker | None = None,
+    *,
+    ghg_failed: bool = False,
 ) -> None:
     """Incrementally flush cumulative daily NetCDFs whenever a horizon bucket finishes."""
     horizons = date_spec.get("horizons")
     if not horizons:
         return
     date_str = date_spec["date_str"]
+    allow_ghg_fallback = bool(getattr(args, "allow_ghg_fallback", True))
+    ghg_soft_h = float(getattr(args, "ghg_soft_timeout_hours", 14.5))
+    init_hh = int(str(getattr(args, "time", "00:00") or "00:00").split(":")[0] or 0)
+    try:
+        base_init_utc = dt.datetime.strptime(date_str, "%Y%m%d").replace(tzinfo=dt.timezone.utc) + dt.timedelta(
+            hours=init_hh
+        )
+        soft_expired = dt.datetime.now(dt.timezone.utc) >= (base_init_utc + dt.timedelta(hours=ghg_soft_h))
+    except ValueError:
+        soft_expired = False
+
     with _MERGE_LOCK:
         for h_spec in horizons:
             ready_marker = h_spec["ready_marker"]
+            core_markers = h_spec.get("core_markers", h_spec["required_markers"])
+            ghg_markers = h_spec.get("ghg_markers", [])
+            ghg_ready = (not ghg_markers) or all(os.path.exists(m) for m in ghg_markers)
+
             if os.path.exists(ready_marker):
-                if status_tracker is not None:
-                    status_tracker.mark_horizon_ready(int(h_spec["horizon_h"]))
+                marker_txt = ""
+                try:
+                    with open(ready_marker, "r", encoding="utf-8") as mf:
+                        marker_txt = mf.read()
+                except OSError:
+                    pass
+                is_fallback_marker = "ghg=fallback" in marker_txt
+                if is_fallback_marker and ghg_markers and ghg_ready and bool(date_spec.get("need_ghg")):
+                    t_upg = time.time()
+                    _flush_date_spec(
+                        date_str=date_str,
+                        need_sfc=False,
+                        need_ml=False,
+                        need_ghg=True,
+                        sfc_files=[],
+                        met_nc_by_lvl=[],
+                        chem_groups_nc_by_lvl=[],
+                        ghg_nc_by_lvl=h_spec["ghg_nc_by_lvl"],
+                        args=args,
+                        skip_if_steps_ge=True,
+                    )
+                    tmp_marker = f"{ready_marker}.tmp.{os.getpid()}"
+                    with open(tmp_marker, "w", encoding="utf-8") as f:
+                        f.write("DONE\nghg=fresh\n")
+                    os.replace(tmp_marker, ready_marker)
+                    if status_tracker is not None:
+                        status_tracker.mark_horizon_ready(int(h_spec["horizon_h"]), ghg_mode="fresh")
+                    log_msg(
+                        f"[STREAM-UPGRADE] {date_str}: horizon 0..{h_spec['horizon_h']}h upgraded to fresh GHG "
+                        f"in {time.time() - t_upg:.1f}s"
+                    )
+                else:
+                    if status_tracker is not None:
+                        status_tracker.mark_horizon_ready(
+                            int(h_spec["horizon_h"]),
+                            ghg_mode="fallback" if is_fallback_marker else "fresh",
+                        )
                 continue
-            if not all(os.path.exists(m) for m in h_spec["required_markers"]):
+
+            if not all(os.path.exists(m) for m in core_markers):
                 break
+
+            can_fallback = bool(date_spec.get("need_ghg")) and ghg_markers and not ghg_ready
+            if can_fallback:
+                if not (allow_ghg_fallback and (soft_expired or ghg_failed)):
+                    break
+                flush_ghg = False
+                ghg_mode = "fallback"
+            else:
+                flush_ghg = bool(date_spec.get("need_ghg")) and ghg_ready
+                ghg_mode = "fresh"
+
             t_start = time.time()
             _flush_date_spec(
                 date_str=date_str,
                 need_sfc=bool(date_spec.get("need_sfc")),
                 need_ml=bool(date_spec.get("need_ml")),
-                need_ghg=bool(date_spec.get("need_ghg")),
+                need_ghg=flush_ghg,
                 sfc_files=h_spec["sfc_nc_files"],
                 met_nc_by_lvl=h_spec["met_nc_by_lvl"],
                 chem_nc_by_lvl=h_spec.get("chem_nc_by_lvl"),
                 chem_groups_nc_by_lvl=h_spec.get("chem_groups_nc_by_lvl"),
-                ghg_nc_by_lvl=h_spec["ghg_nc_by_lvl"],
+                ghg_nc_by_lvl=h_spec["ghg_nc_by_lvl"] if flush_ghg else [],
                 args=args,
                 skip_if_steps_ge=True,
             )
             tmp_marker = f"{ready_marker}.tmp.{os.getpid()}"
             with open(tmp_marker, "w", encoding="utf-8") as f:
-                f.write("DONE\n")
+                f.write(f"DONE\nghg={ghg_mode}\n")
             os.replace(tmp_marker, ready_marker)
             if status_tracker is not None:
-                status_tracker.mark_horizon_ready(int(h_spec["horizon_h"]))
+                status_tracker.mark_horizon_ready(int(h_spec["horizon_h"]), ghg_mode=ghg_mode)
+            suffix = " [GHG=fallback; prev-day GHG preserved]" if ghg_mode == "fallback" else ""
             log_msg(
                 f"[STREAM-READY] {date_str}: horizon 0..{h_spec['horizon_h']}h ready "
-                f"in {time.time() - t_start:.1f}s ({os.path.basename(ready_marker)})"
+                f"in {time.time() - t_start:.1f}s ({os.path.basename(ready_marker)}){suffix}"
             )
 
 
-def check_and_merge(date_spec: dict, args: argparse.Namespace, *, skip_if_steps_ge: bool = False) -> None:
+def check_and_merge(
+    date_spec: dict,
+    args: argparse.Namespace,
+    *,
+    skip_if_steps_ge: bool = False,
+    allow_missing_ghg: bool = False,
+) -> None:
     date_str = date_spec["date_str"]
     temp_raw_dir = date_spec["temp_raw_dir"]
     temp_extract_dir = date_spec["temp_extract_dir"]
 
-    for marker_fp in date_spec["all_markers"]:
-        if not os.path.exists(marker_fp):
-            return
+    core_markers = date_spec.get("core_markers") or date_spec["all_markers"]
+    ghg_markers = date_spec.get("ghg_markers") or []
+    core_done = all(os.path.exists(marker_fp) for marker_fp in core_markers)
+    all_done = all(os.path.exists(marker_fp) for marker_fp in date_spec["all_markers"])
+    if not (all_done or (allow_missing_ghg and core_done)):
+        return
+
+    effective_need_ghg = bool(date_spec.get("need_ghg")) and ((not ghg_markers) or all(os.path.exists(m) for m in ghg_markers))
 
     lock_dir = os.path.join(temp_raw_dir, f"merge_{date_str}.lockdir")
     try:
@@ -1574,17 +1932,20 @@ def check_and_merge(date_spec: dict, args: argparse.Namespace, *, skip_if_steps_
 
     t_merge_start = time.time()
     try:
-        log_msg(f"[MERGE-START] All {len(date_spec['all_markers'])} chunks for {date_str} are complete. Merging...")
+        log_msg(
+            f"[MERGE-START] Core chunks complete for {date_str} "
+            f"(ghg={'fresh' if effective_need_ghg else 'fallback/skipped'}). Merging..."
+        )
         _flush_date_spec(
             date_str=date_str,
             need_sfc=bool(date_spec.get("need_sfc")),
             need_ml=bool(date_spec.get("need_ml")),
-            need_ghg=bool(date_spec.get("need_ghg")),
+            need_ghg=effective_need_ghg,
             sfc_files=date_spec.get("sfc_nc_files", []),
             met_nc_by_lvl=date_spec.get("met_nc_by_lvl", []),
             chem_nc_by_lvl=date_spec.get("chem_nc_by_lvl"),
             chem_groups_nc_by_lvl=date_spec.get("chem_groups_nc_by_lvl"),
-            ghg_nc_by_lvl=date_spec.get("ghg_nc_by_lvl", []),
+            ghg_nc_by_lvl=date_spec.get("ghg_nc_by_lvl", []) if effective_need_ghg else [],
             args=args,
             skip_if_steps_ge=skip_if_steps_ge,
         )
@@ -1597,12 +1958,13 @@ def check_and_merge(date_spec: dict, args: argparse.Namespace, *, skip_if_steps_
         log_msg(f"[MERGE-ERROR] Error during merge for {date_str}: {e}")
         raise
 
-    try:
-        shutil.rmtree(temp_raw_dir, ignore_errors=True)
-        shutil.rmtree(temp_extract_dir, ignore_errors=True)
-        log_msg(f"[CLEANUP] Removed temporary directories for {date_str}.")
-    except Exception as e:
-        log_msg(f"[CLEANUP-WARN] Could not fully clean up temp directories: {e}")
+    if all_done:
+        try:
+            shutil.rmtree(temp_raw_dir, ignore_errors=True)
+            shutil.rmtree(temp_extract_dir, ignore_errors=True)
+            log_msg(f"[CLEANUP] Removed temporary directories for {date_str}.")
+        except Exception as e:
+            log_msg(f"[CLEANUP-WARN] Could not fully clean up temp directories: {e}")
 
 
 def run_task(
@@ -1613,6 +1975,7 @@ def run_task(
     *,
     abort_event: threading.Event | None = None,
     status_tracker: _CamsStatusTracker | None = None,
+    submission_gate: _AdsSubmissionGate | None = None,
 ) -> None:
     if abort_event is not None and abort_event.is_set():
         raise RuntimeError("Task cancelled after fatal CAMS pipeline error")
@@ -1687,13 +2050,14 @@ def run_task(
                 collection == "cams-global-atmospheric-composition-forecasts"
                 and str(getattr(args, "type", "forecast")).lower() == "forecast"
             )
+            wait_deadline_h = float(getattr(args, "wait_deadline_hours", 24.0))
             pub_wait_cfg = None
             if is_ghg_task:
                 pub_wait_cfg = (
                     "GHG-WAIT",
                     "ADS GHG",
                     float(os.environ.get("CAMS_GHG_PUBLISH_DELAY_HOURS", "13.5")),
-                    18.0,
+                    max(18.0, wait_deadline_h),
                     600.0,
                     300.0,
                     0,
@@ -1704,8 +2068,8 @@ def run_task(
                     "CAMS-WAIT",
                     "ADS CAMS",
                     float(os.environ.get("CAMS_PUBLISH_DELAY_HOURS", "10.0")),
-                    15.0,
-                    300.0,
+                    wait_deadline_h,
+                    600.0,
                     180.0,
                     init_hh,
                 )
@@ -1744,24 +2108,34 @@ def run_task(
                 f"leadtimes={lt_desc} -> {os.path.basename(task['output_raw'])}"
             )
 
-            max_retries = max(0, int(getattr(args, "max_retries", 3)))
+            max_retries = max(0, int(getattr(args, "max_retries", 5)))
             retry_base_s = float(getattr(args, "_retry_base_sec", 45.0))
-            c = client or get_thread_cds_client()
+            upstream_poll_cap_s = float(getattr(args, "_upstream_poll_cap_sec", 1800.0))
+            upstream_poll_base_s = float(getattr(args, "_upstream_poll_base_sec", 300.0))
+            c = client or reset_thread_cds_client()
 
             attempt = 0
+            upstream_attempt = 0
             while True:
                 if abort_event is not None and abort_event.is_set():
                     raise RuntimeError("Task cancelled after fatal CAMS pipeline error")
                 if status_tracker is not None:
-                    status_tracker.mark_state(task["name"], "running", attempt=attempt + 1)
+                    status_tracker.mark_state(task["name"], "running", attempt=attempt + upstream_attempt + 1)
 
                 t_req_start = time.time()
+                acquired = False
                 try:
+                    if submission_gate is not None:
+                        submission_gate.acquire(abort_event=abort_event)
+                        acquired = True
                     c.retrieve(
                         task.get("collection", "cams-global-atmospheric-composition-forecasts"),
                         task["request"],
                         task["output_raw"],
                     )
+                    if acquired:
+                        submission_gate.release_ok()
+                        acquired = False
                     dl_elapsed = time.time() - t_req_start
                     raw_size_mb = os.path.getsize(task["output_raw"]) / (1024.0 * 1024.0)
                     log_msg(
@@ -1777,6 +2151,11 @@ def run_task(
                             pass
 
                     is_fatal, err_cat = classify_cams_error(e)
+                    if acquired:
+                        cooldown_s = 60.0 if err_cat in ("upstream_incomplete", "rate_limited") else 20.0
+                        submission_gate.release_error(err_cat, cooldown_sec=cooldown_s)
+                        acquired = False
+
                     if is_fatal:
                         if (
                             err_cat == "bad_request"
@@ -1785,6 +2164,13 @@ def run_task(
                             and dt.datetime.now(dt.timezone.utc) < poll_deadline_utc
                         ):
                             wait_tag, wait_label, _, _, poll_step_s, _, _ = pub_wait_cfg
+                            if status_tracker is not None:
+                                status_tracker.mark_state(
+                                    task["name"],
+                                    "retrying",
+                                    error=f"{wait_label} not yet published (HTTP 400)",
+                                    attempt=attempt + upstream_attempt + 1,
+                                )
                             log_msg(
                                 f"[{wait_tag}] {task['name']} | {wait_label} not yet published in catalogue "
                                 f"(HTTP 400); polling again in {int(poll_step_s)}s..."
@@ -1797,16 +2183,52 @@ def run_task(
                             c = reset_thread_cds_client()
                             continue
                         if status_tracker is not None:
-                            status_tracker.mark_state(task["name"], "failed", error=str(e), attempt=attempt + 1)
+                            status_tracker.mark_state(
+                                task["name"], "failed", error=str(e), attempt=attempt + upstream_attempt + 1
+                            )
                         if abort_event is not None:
                             abort_event.set()
                         log_msg(f"[FAILED-FAST] {task['name']} | Non-retryable {err_cat}: {e}")
                         raise
 
+                    if err_cat in ("upstream_incomplete", "rate_limited"):
+                        now_utc = dt.datetime.now(dt.timezone.utc)
+                        if poll_deadline_utc is not None and now_utc < poll_deadline_utc:
+                            backoff_s = min(upstream_poll_cap_s, upstream_poll_base_s * (2 ** min(upstream_attempt, 3)))
+                            rem_s = max(1.0, (poll_deadline_utc - now_utc).total_seconds())
+                            sleep_s = min(backoff_s, rem_s)
+                            if status_tracker is not None:
+                                status_tracker.mark_state(
+                                    task["name"],
+                                    "retrying",
+                                    error=str(e),
+                                    attempt=attempt + upstream_attempt + 1,
+                                )
+                            log_msg(
+                                f"[UPSTREAM-WAIT #{upstream_attempt + 1}] {task['name']} | "
+                                f"{err_cat}: {str(e).splitlines()[0][:180]} | Waiting {sleep_s / 60.0:.1f}m before retry..."
+                            )
+                            if abort_event is not None:
+                                if abort_event.wait(sleep_s):
+                                    raise RuntimeError("Task cancelled after fatal CAMS pipeline error")
+                            else:
+                                time.sleep(sleep_s)
+                            upstream_attempt += 1
+                            c = reset_thread_cds_client()
+                            continue
+                        if status_tracker is not None:
+                            status_tracker.mark_state(
+                                task["name"], "failed", error=str(e), attempt=attempt + upstream_attempt + 1
+                            )
+                        log_msg(f"[UPSTREAM-TIMEOUT] {task['name']} | Deadline exceeded for {err_cat}: {e}")
+                        raise CamsUpstreamNotReadyError(f"{task['name']} upstream incomplete past deadline: {e}") from e
+
                     if attempt < max_retries:
                         backoff_s = min(300.0, retry_base_s * (2**attempt))
                         if status_tracker is not None:
-                            status_tracker.mark_state(task["name"], "retrying", error=str(e), attempt=attempt + 1)
+                            status_tracker.mark_state(
+                                task["name"], "retrying", error=str(e), attempt=attempt + upstream_attempt + 1
+                            )
                         log_msg(
                             f"[RETRY {attempt + 1}/{max_retries}] {task['name']} | "
                             f"{err_cat}: {e} | Waiting {backoff_s:g}s before retry..."
@@ -1820,9 +2242,9 @@ def run_task(
                         c = reset_thread_cds_client()
                     else:
                         if status_tracker is not None:
-                            status_tracker.mark_state(task["name"], "failed", error=str(e), attempt=attempt + 1)
-                        if abort_event is not None:
-                            abort_event.set()
+                            status_tracker.mark_state(
+                                task["name"], "failed", error=str(e), attempt=attempt + upstream_attempt + 1
+                            )
                         log_msg(f"[FAILED] {task['name']} | Exhausted {max_retries} retries. Last error: {e}")
                         raise
 
@@ -1854,6 +2276,19 @@ def run_task(
         check_and_merge(task["date_spec"], args)
 
 
+def _pending_core_probe_dates(tasks: list[dict], args: argparse.Namespace) -> list[str]:
+    dates_needed: list[str] = []
+    for t in tasks:
+        if t.get("collection") == "cams-global-greenhouse-gas-forecasts":
+            continue
+        if not (os.path.exists(t["marker"]) and os.path.exists(t["output_nc"])):
+            d_str = t["date_str"]
+            d_dash = t["date_spec"].get("date_dash") or f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]}"
+            if d_dash not in dates_needed:
+                dates_needed.append(d_dash)
+    return dates_needed
+
+
 def execute_cams_pipeline(args: argparse.Namespace) -> list[dict]:
     """Execute or plan the CAMS download & daily CDM NetCDF merge pipeline."""
     tasks = generate_tasks(args)
@@ -1862,8 +2297,20 @@ def execute_cams_pipeline(args: argparse.Namespace) -> list[dict]:
         print(f"{len(tasks)} tasks (0..{len(tasks) - 1})")
         return tasks
 
+    status_paths: list[str | Path] = []
+    if tasks:
+        status_paths.append(Path(args.data_root_folder) / f".cams_status_{tasks[0]['date_str']}.json")
+    else:
+        clean_start = str(args.start_date).replace("-", "")[:8]
+        status_paths.append(Path(args.data_root_folder) / f".cams_status_{clean_start}.json")
+    if getattr(args, "status_file", None):
+        status_paths.append(args.status_file)
+
     if not tasks:
         log_msg("No pending tasks to execute.")
+        if getattr(args, "probe_only", False):
+            st = _CamsStatusTracker([], status_paths)
+            st.finish("ready", message="All daily NetCDFs already present")
         return tasks
 
     if args.task_index is not None:
@@ -1873,19 +2320,88 @@ def execute_cams_pipeline(args: argparse.Namespace) -> list[dict]:
         run_task(task, args, defer_merge=False)
         return tasks
 
-    status_paths: list[str | Path] = [
-        Path(args.data_root_folder) / f".cams_status_{tasks[0]['date_str']}.json",
-    ]
-    if getattr(args, "status_file", None):
-        status_paths.append(args.status_file)
     status_tracker = _CamsStatusTracker(tasks, status_paths)
     abort_event = threading.Event()
 
+    times, _ = resolve_time_and_leadtimes(args)
+    run_canary = bool(getattr(args, "canary_probe", False)) and str(args.type).lower() == "forecast"
+    if run_canary:
+        probe_dates = _pending_core_probe_dates(tasks, args)
+        if probe_dates:
+            wait_deadline_h = float(getattr(args, "wait_deadline_hours", 24.0))
+            init_hh = int(str(getattr(args, "time", "00:00") or "00:00").split(":")[0] or 0)
+            canary_backoffs = [600.0, 1200.0, 1800.0, 3600.0]
+            for d_dash in probe_dates:
+                d_clean = d_dash.replace("-", "")[:8]
+                base_init_utc = dt.datetime.strptime(d_clean, "%Y%m%d").replace(
+                    tzinfo=dt.timezone.utc
+                ) + dt.timedelta(hours=init_hh)
+                deadline_utc = base_init_utc + dt.timedelta(hours=wait_deadline_h)
+                probe_idx = 0
+                while True:
+                    status_tracker.set_pipeline_state("probing", f"Probing ADS readiness for {d_dash}...")
+                    try:
+                        ready, cat, detail = run_cams_canary_probe(
+                            d_dash,
+                            times,
+                            area=getattr(args, "area", None),
+                            check_ml=not bool(getattr(args, "sfc_only", False)),
+                        )
+                    except Exception as exc:
+                        status_tracker.mark_state(tasks[0]["name"], "failed", error=str(exc), attempt=1)
+                        status_tracker.finish("failed", message=str(exc))
+                        log_msg(f"[CANARY-FATAL] {d_dash} | {exc}")
+                        raise RuntimeError(f"CAMS fetch pipeline failed during readiness probe: {exc}") from exc
+
+                    if ready:
+                        log_msg(f"[CANARY-OK] {d_dash} | {detail}")
+                        break
+
+                    msg = f"{d_dash}: {cat} ({detail})"
+                    log_msg(f"[CANARY-NOT-READY] {msg}")
+                    if getattr(args, "probe_only", False):
+                        status_tracker.finish("waiting_upstream", message=msg)
+                        raise CamsUpstreamNotReadyError(msg)
+
+                    now_utc = dt.datetime.now(dt.timezone.utc)
+                    if now_utc >= deadline_utc:
+                        status_tracker.mark_state(tasks[0]["name"], "failed", error=msg, attempt=probe_idx + 1)
+                        status_tracker.finish("waiting_upstream", message=f"Timed out waiting for {msg}")
+                        raise CamsUpstreamNotReadyError(f"Timed out waiting for ADS readiness: {msg}")
+
+                    wait_s = min(
+                        canary_backoffs[min(probe_idx, len(canary_backoffs) - 1)],
+                        max(1.0, (deadline_utc - now_utc).total_seconds()),
+                    )
+                    status_tracker.set_pipeline_state(
+                        "waiting_upstream",
+                        f"{msg}; next probe in {wait_s / 60.0:.0f}m",
+                    )
+                    log_msg(f"[CANARY-WAIT] Sleeping {wait_s / 60.0:.1f}m before next readiness probe for {d_dash}...")
+                    time.sleep(wait_s)
+                    probe_idx += 1
+
+        if getattr(args, "probe_only", False):
+            status_tracker.finish("ready", message="ADS canary readiness probe passed")
+            return tasks
+
+    status_tracker.set_pipeline_state("running", "Downloading CAMS chunks")
     max_workers = max(1, int(args.max_workers))
-    log_msg(f"Starting ThreadPoolExecutor queue pipeline with max_workers={max_workers} across {len(tasks)} total tasks...")
+    submit_delay_sec = float(getattr(args, "submit_delay_sec", 10.0))
+    submission_gate = _AdsSubmissionGate(max_workers=max_workers, min_submit_interval_sec=submit_delay_sec)
+    log_msg(
+        f"Starting ThreadPoolExecutor queue pipeline with max_workers={max_workers}, "
+        f"submit_delay={submit_delay_sec:g}s across {len(tasks)} total tasks..."
+    )
 
     t_all_start = time.time()
-    failures: list[tuple[str, Exception]] = []
+    core_failures: list[tuple[str, Exception]] = []
+    ghg_failures: list[tuple[str, Exception]] = []
+    allow_ghg_fallback = bool(getattr(args, "allow_ghg_fallback", True))
+    seen_date_specs: dict[str, dict] = {}
+    for t in tasks:
+        seen_date_specs.setdefault(t["date_str"], t["date_spec"])
+
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
     future_to_task = {
         executor.submit(
@@ -1896,24 +2412,47 @@ def execute_cams_pipeline(args: argparse.Namespace) -> list[dict]:
             True,
             abort_event=abort_event,
             status_tracker=status_tracker,
+            submission_gate=submission_gate,
         ): task
         for task in tasks
     }
+    pending_futs = set(future_to_task.keys())
     try:
-        for future in concurrent.futures.as_completed(future_to_task):
-            task = future_to_task[future]
-            try:
-                future.result()
-                if getattr(args, "stream_daily", False):
-                    check_and_flush_horizons(task["date_spec"], args, status_tracker=status_tracker)
-            except Exception as exc:
-                failures.append((task["name"], exc))
-                status_tracker.mark_state(task["name"], "failed", error=str(exc))
-                status_tracker.finish("failed")
-                log_msg(f"[TASK-ERROR] {task['name']} raised exception: {exc}")
-                abort_event.set()
-                for pending_fut in future_to_task:
-                    pending_fut.cancel()
+        while pending_futs:
+            done_futs, pending_futs = concurrent.futures.wait(
+                pending_futs, timeout=30.0, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            for future in done_futs:
+                task = future_to_task[future]
+                try:
+                    future.result()
+                except Exception as exc:
+                    is_fatal, err_cat = classify_cams_error(exc)
+                    is_ghg_task = task.get("collection") == "cams-global-greenhouse-gas-forecasts"
+                    if is_ghg_task and allow_ghg_fallback and err_cat != "auth_or_license":
+                        ghg_failures.append((task["name"], exc))
+                        status_tracker.mark_state(task["name"], "failed", error=str(exc))
+                        log_msg(f"[GHG-FALLBACK-WARN] {task['name']} failed ({exc}); preserving prev-day GHG.")
+                    else:
+                        core_failures.append((task["name"], exc))
+                        status_tracker.mark_state(task["name"], "failed", error=str(exc))
+                        log_msg(f"[TASK-ERROR] {task['name']} raised exception: {exc}")
+                        if is_fatal:
+                            abort_event.set()
+                            for pf in list(pending_futs):
+                                pf.cancel()
+                            pending_futs.clear()
+                            break
+
+            if getattr(args, "stream_daily", False) and not abort_event.is_set():
+                for ds_spec in seen_date_specs.values():
+                    check_and_flush_horizons(
+                        ds_spec,
+                        args,
+                        status_tracker=status_tracker,
+                        ghg_failed=bool(ghg_failures),
+                    )
+            if abort_event.is_set():
                 break
     except Exception:
         abort_event.set()
@@ -1922,33 +2461,48 @@ def execute_cams_pipeline(args: argparse.Namespace) -> list[dict]:
             pending_fut.cancel()
         raise
     finally:
-        if failures:
+        if core_failures or abort_event.is_set():
             executor.shutdown(wait=False, cancel_futures=True)
         else:
             executor.shutdown(wait=True, cancel_futures=True)
 
-    if failures:
-        status_tracker.finish("failed")
-        log_msg(f"Pipeline failed with {len(failures)} failed task(s):")
-        for name, exc in failures:
+    if core_failures:
+        all_upstream = all(
+            isinstance(exc, CamsUpstreamNotReadyError)
+            or classify_cams_error(exc)[1] in ("upstream_incomplete", "rate_limited")
+            for _, exc in core_failures
+        )
+        final_state = "waiting_upstream" if all_upstream else "failed"
+        summary = "; ".join(f"{name}: {str(exc).splitlines()[0][:120]}" for name, exc in core_failures[:3])
+        status_tracker.finish(final_state, message=summary)
+        log_msg(f"Pipeline stopped ({final_state}) with {len(core_failures)} failed task(s):")
+        for name, exc in core_failures:
             log_msg(f"  - {name}: {exc}")
-        raise RuntimeError(f"CAMS fetch pipeline failed ({len(failures)} failed task(s)).")
+        if all_upstream:
+            raise CamsUpstreamNotReadyError(f"CAMS upstream incomplete: {summary}")
+        raise RuntimeError(f"CAMS fetch pipeline failed ({len(core_failures)} failed task(s)).")
 
-    seen_dates: set[str] = set()
-    for task in tasks:
-        d_str = task["date_str"]
-        if d_str not in seen_dates:
-            seen_dates.add(d_str)
-            check_and_merge(
-                task["date_spec"],
+    for d_str, ds_spec in seen_date_specs.items():
+        if getattr(args, "stream_daily", False):
+            check_and_flush_horizons(
+                ds_spec,
                 args,
-                skip_if_steps_ge=bool(getattr(args, "stream_daily", False)),
+                status_tracker=status_tracker,
+                ghg_failed=bool(ghg_failures),
             )
+        check_and_merge(
+            ds_spec,
+            args,
+            skip_if_steps_ge=bool(getattr(args, "stream_daily", False)),
+            allow_missing_ghg=bool(ghg_failures) and allow_ghg_fallback,
+        )
 
-    status_tracker.finish("completed")
+    final_msg = "Completed with prev-day GHG fallback" if ghg_failures else None
+    status_tracker.finish("completed", message=final_msg)
     total_wall = time.time() - t_all_start
     log_msg(
-        f"[ALL-COMPLETE] All {len(tasks)} tasks and daily merges finished in {total_wall:.1f}s ({total_wall / 60.0:.2f}m)."
+        f"[ALL-COMPLETE] All {len(tasks)} tasks finished in {total_wall:.1f}s ({total_wall / 60.0:.2f}m)"
+        + (f" (with {len(ghg_failures)} GHG fallback task(s))." if ghg_failures else ".")
     )
     return tasks
 
@@ -1982,6 +2536,12 @@ def download_cams_forecast(
     stream_daily: bool | None = None,
     segment_hours: int | None = 24,
     status_file: str | Path | None = None,
+    canary_probe: bool | None = None,
+    probe_only: bool = False,
+    submit_delay_sec: float | None = None,
+    allow_ghg_fallback: bool | None = None,
+    ghg_soft_timeout_hours: float | None = None,
+    wait_deadline_hours: float | None = None,
 ) -> list[dict]:
     """Programmatic entry point matching the CAMS GRIB pipelined downloader CLI."""
     if leadtimes is not None:
@@ -2021,6 +2581,12 @@ def download_cams_forecast(
         stream_daily=stream_daily,
         segment_hours=segment_hours,
         status_file=str(status_file) if status_file is not None else None,
+        canary_probe=canary_probe,
+        probe_only=bool(probe_only),
+        submit_delay_sec=submit_delay_sec,
+        allow_ghg_fallback=allow_ghg_fallback,
+        ghg_soft_timeout_hours=ghg_soft_timeout_hours,
+        wait_deadline_hours=wait_deadline_hours,
     )
     apply_config_and_defaults(ns)
     return execute_cams_pipeline(ns)
@@ -2030,6 +2596,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     try:
         execute_cams_pipeline(args)
+    except CamsUpstreamNotReadyError as exc:
+        log_msg(f"Upstream not ready: {exc}")
+        sys.exit(EX_TEMPFAIL)
     except (RuntimeError, ValueError) as exc:
         log_msg(f"Error: {exc}")
         sys.exit(1)
