@@ -70,6 +70,131 @@ _GAS_SPECIES = (
     ("TRCH4", "ch4", "ghg", 16.043, 1.05e-6),
 )
 
+# All 64 <SPC>_full tracers from CB05 tropospheric MECCA mechanism in kg kg-1 (MMR).
+# Fields: (icon_var_name, cams_var_name, src_kind, bg_mmr, include_latbc, scale)
+_MECCA_CB05_SPECIES: tuple[tuple[str, str | None, str, float, bool, float], ...] = (
+    ("Rn_full", None, "const", 1.0e-30, False, 1.0),
+    ("CH3SO3H_full", None, "const", 1.0e-30, False, 1.0),
+    ("SO4_full", "aermr11", "ml", 1.0e-12, True, 1.0),
+    ("Pb_full", None, "const", 1.0e-30, False, 1.0),
+    ("N_full", None, "const", 1.0e-30, False, 1.0),
+    ("NH3_full", "nh3", "ml", 1.0e-11, True, 1.0),
+    ("N2O_full", None, "const", 5.09e-7, True, 1.0),
+    ("C3H8_full", "c3h8", "ml", 1.0e-11, True, 1.0),
+    ("CH3_full", None, "const", 1.0e-30, False, 1.0),
+    ("SO2_full", "so2", "ml", 1.0e-11, True, 1.0),
+    ("N2O5_full", "n2o5", "ml", 1.0e-12, True, 1.0),
+    ("PAN_full", "pan", "ml", 1.0e-11, True, 1.0),
+    ("DMS_full", None, "const", 1.0e-12, False, 1.0),
+    ("C2H5OH_full", "c2h5oh", "ml", 1.0e-11, True, 1.0),
+    ("C2H6_full", "c2h6", "ml", 1.0e-10, True, 1.0),
+    ("MACO2H_full", "mcooh", "ml", 1.0e-12, True, 1.0),
+    ("HCO_full", None, "const", 1.0e-30, False, 1.0),
+    ("HCOOH_full", "hcooh", "ml", 1.0e-11, True, 1.0),
+    ("RXPAR_full", None, "const", 1.0e-30, False, 1.0),
+    ("CH3OH_full", "ch3oh", "ml", 1.0e-10, True, 1.0),
+    ("CH3O_full", None, "const", 1.0e-30, False, 1.0),
+    ("ROR_full", None, "const", 1.0e-30, False, 1.0),
+    ("H2O2_full", "h2o2", "ml", 1.0e-10, True, 1.0),
+    ("CH3COCH3_full", "ch3coch3", "ml", 1.0e-10, True, 1.0),
+    ("C2H4_full", "c2h4", "ml", 1.0e-11, True, 1.0),
+    ("HNO4_full", "ho2no2", "ml", 1.0e-12, True, 1.0),
+    ("CH3OOH_full", "ch3ooh", "ml", 1.0e-11, True, 1.0),
+    ("CH4_full", "ch4", "ghg_or_ml:ch4_c", 1.05e-6, True, 1.0),
+    ("HYPROPO2_full", None, "const", 1.0e-30, False, 1.0),
+    ("NH2_full", None, "const", 1.0e-30, False, 1.0),
+    ("IC3H7O2_full", None, "const", 1.0e-30, False, 1.0),
+    ("H2O_full", None, "qv", 1.0e-6, True, 1.0),
+    ("H2_full", None, "const", 3.83e-8, True, 1.0),
+    ("MGLYOX_full", "ch3cocho", "ml", 1.0e-12, True, 1.0),
+    ("OLE_full", "ole", "ml", 1.0e-11, True, 1.0),
+    ("C3H6_full", "c3h6", "ml", 1.0e-11, True, 1.0),
+    ("CO_full", "co", "ml", 8.0e-8, True, 1.0),
+    ("HNO3_full", "hno3", "ml", 1.0e-10, True, 1.0),
+    ("C5H8_full", "c5h8", "ml", 1.0e-11, True, 1.0),
+    ("XO2N_full", None, "const", 1.0e-30, False, 1.0),
+    ("ISPD_full", "ispd", "ml", 1.0e-11, True, 1.0),
+    ("LTERP_full", "c10h16", "ml", 1.0e-11, True, 1.0),
+    ("PAR_full", "par", "ml", 1.0e-10, True, 14.03 / 12.011),
+    ("ACO2_full", None, "const", 1.0e-30, False, 1.0),
+    ("H_full", None, "const", 1.0e-30, False, 1.0),
+    ("HCHO_full", "hcho", "ml", 1.0e-10, True, 1.0),
+    ("ROOH_full", None, "const", 1.0e-30, False, 1.0),
+    ("CH3CO3_full", "c2o3", "ml", 1.0e-14, True, 1.0),
+    ("CH3CHO_full", "ald2", "ml", 1.0e-11, True, 1.0),
+    ("XO2_full", None, "const", 1.0e-30, False, 1.0),
+    ("ORGNTR_full", "onit", "ml", 1.0e-11, True, 1.0),
+    ("CH3O2_full", None, "const", 1.0e-30, False, 1.0),
+    ("HO2_full", "ho2", "ml", 1.0e-14, True, 1.0),
+    ("OH_full", "oh", "ml", 1.0e-14, True, 1.0),
+    ("O1D_full", None, "const", 1.0e-30, False, 1.0),
+    ("NO_full", "no", "ml", 1.0e-11, True, 1.0),
+    ("NO2_full", "no2", "ml", 5.0e-11, True, 1.0),
+    ("O3P_full", None, "const", 1.0e-30, False, 1.0),
+    ("O3_full", "go3", "ml", 6.0e-8, True, 1.0),
+    ("NO3_full", "no3", "ml", 1.0e-13, True, 1.0),
+    ("O2_full", None, "const", 0.2314, True, 1.0),
+    ("N2_full", None, "const", 0.7552, True, 1.0),
+    ("CO2_full", "co2", "ghg", 6.40e-4, True, 1.0),
+    ("Dummy_full", None, "const", 1.0e-30, False, 1.0),
+)
+
+
+def _iter_icon_gas_specs(chemistry_mode: str, *, latbc_only: bool = False):
+    """Yield `(var_name, cams_var, src_kind, bg_mmr, scale)` for the requested `chemistry_mode`."""
+    mode = str(chemistry_mode or "chemtracer").strip().lower()
+    if mode in ("chemtracer", "passive", ""):
+        for tr_name, cams_var, src_kind, _, bg_val in _GAS_SPECIES:
+            yield tr_name, cams_var, src_kind, bg_val, 1.0
+        return
+    if mode == "mecca_cb05":
+        for tr_name, cams_var, src_kind, bg_val, include_latbc, scale in _MECCA_CB05_SPECIES:
+            if latbc_only and not include_latbc:
+                continue
+            yield tr_name, cams_var, src_kind, bg_val, scale
+        return
+    raise ValueError(f"Unsupported ICON chemistry_mode {chemistry_mode!r}; expected 'chemtracer' or 'mecca_cb05'.")
+
+
+def _extract_icon_gas_mmr(
+    *,
+    cams_var: str | None,
+    src_kind: str,
+    bg_val: float,
+    scale: float,
+    target_shape: tuple[int, int],
+    ds_chem_ml: nc.Dataset,
+    idx_chem_ml: tuple[Any, ...],
+    w_chem_ml: _BilinearWeights,
+    ds_ghg: nc.Dataset | None,
+    idx_ghg: tuple[Any, ...],
+    w_ghg: _BilinearWeights | None,
+    qv_target: np.ndarray,
+    map_vert: Any,
+) -> np.ndarray:
+    """Compute one 3D gas species array (`kg kg-1`) on target vertical levels and mesh."""
+    if src_kind == "qv":
+        return np.maximum(qv_target, 1.0e-12).astype(np.float32)
+    if src_kind == "const":
+        return np.full(target_shape, bg_val, dtype=np.float32)
+
+    raw_3d = None
+    if src_kind == "ml" and cams_var and cams_var in ds_chem_ml.variables:
+        raw_3d = np.maximum(w_chem_ml.interp(_read_cams_var(ds_chem_ml, cams_var, idx_chem_ml)), 0.0)
+    elif src_kind.startswith("ghg"):
+        if cams_var and ds_ghg is not None and cams_var in ds_ghg.variables and w_ghg is not None:
+            raw_3d = np.maximum(w_ghg.interp(_read_cams_var(ds_ghg, cams_var, idx_ghg)), 0.0)
+        elif src_kind.startswith("ghg_or_ml:"):
+            ml_fallback = src_kind.split(":", 1)[1]
+            if ml_fallback in ds_chem_ml.variables:
+                raw_3d = np.maximum(w_chem_ml.interp(_read_cams_var(ds_chem_ml, ml_fallback, idx_chem_ml)), 0.0)
+
+    if raw_3d is None:
+        return np.full(target_shape, bg_val, dtype=np.float32)
+    if scale != 1.0:
+        raw_3d = raw_3d * np.float64(scale)
+    return map_vert(raw_3d)
+
 _SOIL_TEXTURES = (
     "fr_hcla", "fr_silc", "fr_lcla", "fr_sicl", "fr_cloa",
     "fr_silt", "fr_silo", "fr_scla", "fr_loam", "fr_sclo",
@@ -483,6 +608,7 @@ def prepare_icon_ic(
     met_sfc_prefix: str = "ECMWF-CAMS_sfc",
     met_ml_dir: Path | str | None = None,
     met_ml_prefix: str = "ECMWF-CAMS_ml",
+    chemistry_mode: str = "chemtracer",
 ) -> dict[str, Path]:
     """
     Generate `ifs2icon`, `ART_STY`, `ART_IAE`, and `ART_ICE` initial files at `start_dt`.
@@ -831,15 +957,23 @@ def prepare_icon_ic(
             hv.axis = "Z"
             hv[:] = np.arange(1, 91, dtype=np.float64)
 
-            for tr_name, cams_var, src_kind, _, bg_val in _GAS_SPECIES:
-                if src_kind == "ml" and cams_var in ds_chem_ml.variables:
-                    raw_3d = np.maximum(w_chem_ml.interp(_read_cams_var(ds_chem_ml, cams_var, idx_chem_ml)), 0.0)
-                    tr_icon = _vertical_interp_columns(z_chem, raw_3d, z_icon)
-                elif src_kind == "ghg" and ds_ghg is not None and cams_var in ds_ghg.variables and w_ghg is not None:
-                    raw_3d = np.maximum(w_ghg.interp(_read_cams_var(ds_ghg, cams_var, idx_ghg)), 0.0)
-                    tr_icon = _vertical_interp_columns(z_chem, raw_3d, z_icon)
-                else:
-                    tr_icon = np.full((90, n_c), bg_val, dtype=np.float32)
+            qv_icon = _vertical_interp_columns(z_chem, np.maximum(q_chem_col, 1.0e-12), z_icon)
+            for tr_name, cams_var, src_kind, bg_val, scale in _iter_icon_gas_specs(chemistry_mode, latbc_only=False):
+                tr_icon = _extract_icon_gas_mmr(
+                    cams_var=cams_var,
+                    src_kind=src_kind,
+                    bg_val=bg_val,
+                    scale=scale,
+                    target_shape=(90, n_c),
+                    ds_chem_ml=ds_chem_ml,
+                    idx_chem_ml=idx_chem_ml,
+                    w_chem_ml=w_chem_ml,
+                    ds_ghg=ds_ghg,
+                    idx_ghg=idx_ghg,
+                    w_ghg=w_ghg,
+                    qv_target=qv_icon,
+                    map_vert=lambda raw: _vertical_interp_columns(z_chem, raw, z_icon),
+                )
 
                 vt = dst.createVariable(tr_name, "f4", ("time", "height", "cell"), zlib=True, complevel=1)
                 _set_cell_attrs(vt, f"{tr_name} mass mixing ratio", "kg kg-1")
@@ -872,6 +1006,7 @@ def prepare_icon_latbc(
     met_sfc_prefix: str = "ECMWF-CAMS_sfc",
     met_ml_dir: Path | str | None = None,
     met_ml_prefix: str = "ECMWF-CAMS_ml",
+    chemistry_mode: str = "chemtracer",
 ) -> list[Path]:
     """Generate 3-hourly NetCDF LatBC files on `latbc_grid_path` using `met_sfc` + `met_ml` + CAMS chem/GHG."""
     cams_dir = Path(cams_dir)
@@ -1051,15 +1186,22 @@ def prepare_icon_latbc(
                     _set_cell_attrs(vn, n_var, "kg-1")
                     vn[0, :, :] = n_arr
 
-                for tr_name, cams_var, src_kind, _, bg_val in _GAS_SPECIES:
-                    if src_kind == "ml" and cams_var in ds_chem_ml.variables:
-                        raw = np.maximum(w_chem_ml.interp(_read_cams_var(ds_chem_ml, cams_var, idx_chem_ml)), 0.0)
-                        arr = _map_chem_to_met_levels(raw)
-                    elif src_kind == "ghg" and ds_ghg is not None and cams_var in ds_ghg.variables and w_ghg is not None:
-                        raw = np.maximum(w_ghg.interp(_read_cams_var(ds_ghg, cams_var, idx_ghg)), 0.0)
-                        arr = _map_chem_to_met_levels(raw)
-                    else:
-                        arr = np.full((n_ml, geom["n_cells"]), bg_val, dtype=np.float32)
+                for tr_name, cams_var, src_kind, bg_val, scale in _iter_icon_gas_specs(chemistry_mode, latbc_only=True):
+                    arr = _extract_icon_gas_mmr(
+                        cams_var=cams_var,
+                        src_kind=src_kind,
+                        bg_val=bg_val,
+                        scale=scale,
+                        target_shape=(n_ml, geom["n_cells"]),
+                        ds_chem_ml=ds_chem_ml,
+                        idx_chem_ml=idx_chem_ml,
+                        w_chem_ml=w_chem_ml,
+                        ds_ghg=ds_ghg,
+                        idx_ghg=idx_ghg,
+                        w_ghg=w_ghg,
+                        qv_target=q_met,
+                        map_vert=_map_chem_to_met_levels,
+                    )
                     vt = dst.createVariable(tr_name, "f4", ("time", "lev", "cell"), zlib=True, complevel=1)
                     _set_cell_attrs(vt, tr_name, "kg kg-1")
                     vt[0, :, :] = arr
