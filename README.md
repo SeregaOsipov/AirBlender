@@ -37,11 +37,15 @@ AirBlender/
 │   ├── ocean/                        # Region-agnostic ROMS 4.3 / COAWST v3.9 preprocessors
 │   │   ├── ocean_fetch.py            # Waterfall fetch: cmems_glo12 -> hycom_espcd -> noaa_rtofs_s3
 │   │   ├── roms_grid.py              # Mercator grid, SRTM30+ bathy, rx0 smoothing & connected-basin mask
+│   │   ├── ocean_fetch.py            # Multi-tier CMEMS -> HYCOM -> RTOFS ocean downloader
+│   │   ├── openoil_coupler.py        # 3D OpenOil / ADIOS spill & SAR backtrack coupler
+│   │   ├── roms_grid.py              # Region-agnostic stretched ROMS grid & rx0 bathymetry smoother
 │   │   ├── roms_icbc.py              # Initial (warm restart / donor) & open boundary ocean_bdy.nc
 │   │   ├── roms_nest.py              # 1-way barotropic/baroclinic split ROMS2ROMS child nesting
 │   │   ├── roms_frc.py               # Keyless ECMWF 0.1° OpenData bulk flux forcing (ocean_frc.nc)
 │   │   ├── roms_tides.py             # EOT20 8-constituent tidal harmonics & ellipse transform
-│   │   └── vgrid.py                  # ROMS Vtransform/Vstretching vertical S-coordinate solver
+│   │   ├── vgrid.py                  # ROMS Vtransform/Vstretching vertical S-coordinate solver
+│   │   └── wave_fetch.py             # Keyless ECMWF 0.25° OpenData wave & derived Stokes drift
 │   ├── fetch/                        # Optional donor data fetchers (pip install airblender[fetch])
 │   │   ├── dynamics.py               # Multi-provider dynamics resolver (9 km MARS -> 0.1° OpenData -> 0.4° CAMS)
 │   │   ├── cams_forecast.py          # CAMS Cy49r1 GRIB pipelining, canary probe, paced gate & GHG soft-fallback
@@ -251,6 +255,14 @@ Run the synthetic verification suite (Tests 1–11 covering physics DSL, RACM/RA
 ```bash
 python auxiliary/aerosol_parameters_for_MADE_IC_BC.py
 python tests/test_airblender.py
+pytest tests/test_ocean_roms.py tests/test_openoil.py
+```
+
+And via CLI for waves & 3D OpenOil trajectories:
+
+```bash
+airblender fetch-wave --date 2026-12-03 --outdir /path/to/wave --hours 120
+airblender run-openoil --scenario-id ras_laffan --roms-dir /path/to/roms_run --out /path/to/traj.nc --start 2026-12-03T00:00:00Z --lat 25.93 --lon 51.62
 ```
 
 ---

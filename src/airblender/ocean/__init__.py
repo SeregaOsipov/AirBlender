@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 from airblender.ocean.ocean_fetch import fetch_global_ocean
+from airblender.ocean.openoil_coupler import SpillReleaseSpec, build_openoil_readers, run_openoil_simulation
 from airblender.ocean.roms_frc import build_roms_frc
 from airblender.ocean.roms_grid import build_roms_grid, compute_rx0
 from airblender.ocean.roms_icbc import build_roms_icbc
 from airblender.ocean.roms_nest import build_roms_nested_icbc
 from airblender.ocean.roms_tides import build_roms_tides
 from airblender.ocean.vgrid import compute_depths_and_hz, compute_roms_stretching
+from airblender.ocean.wave_fetch import compute_surface_stokes_drift, fetch_opendata_wave, probe_opendata_wave
 
 __all__ = [
+    "SpillReleaseSpec",
+    "build_openoil_readers",
     "build_roms_frc",
     "build_roms_grid",
     "build_roms_icbc",
@@ -18,5 +22,9 @@ __all__ = [
     "compute_depths_and_hz",
     "compute_roms_stretching",
     "compute_rx0",
+    "compute_surface_stokes_drift",
     "fetch_global_ocean",
+    "fetch_opendata_wave",
+    "probe_opendata_wave",
+    "run_openoil_simulation",
 ]

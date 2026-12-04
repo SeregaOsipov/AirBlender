@@ -9,7 +9,7 @@ from typing import Sequence
 from airblender.cams2wps import convert_cams_to_wps
 from airblender.fetch import cams_eac4, cams_forecast, dynamics, ecmwf_ifs, era5_soil, merra2, opendata
 from airblender.icon_icbc import prepare_icon_ic, prepare_icon_latbc
-from airblender.ocean import ocean_fetch, roms_frc, roms_grid, roms_icbc, roms_nest, roms_tides
+from airblender.ocean import ocean_fetch, openoil_coupler, roms_frc, roms_grid, roms_icbc, roms_nest, roms_tides, wave_fetch
 from airblender.palm_dynamic import PALM_MODES, generate_palm_dynamic_driver
 from airblender.utils.time_io import parse_wrf_datetime
 from airblender.wrf_icbc import run_wrf_icbc
@@ -267,6 +267,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     roms_nest.build_arg_parser(sub.add_parser("prep-roms-nest", help="Generate offline 1-way nested ROMS child ini/bdy"))
     roms_frc.build_arg_parser(sub.add_parser("prep-roms-frc", help="Generate ROMS ocean_frc.nc"))
     roms_tides.build_arg_parser(sub.add_parser("prep-roms-tides", help="Generate ROMS ocean_tides.nc"))
+    wave_fetch.build_arg_parser(sub.add_parser("fetch-wave", help="Download ECMWF OpenData 0.25-deg wave & Stokes drift"))
+    openoil_coupler.build_arg_parser(sub.add_parser("run-openoil", help="Run 3D OpenOil trajectory & weathering model"))
 
     args = parser.parse_args(argv)
     cmd = args.subcommand
@@ -469,3 +471,50 @@ def main(argv: Sequence[str] | None = None) -> None:
             reference_dt=args.ref_date,
             tides_dir=args.tides_dir,
         )
+    elif cmd == "fetch-wave":
+        res = wave_fetch.fetch_opendata_wave(
+            args.date,
+            out_dir=args.outdir,
+            time_str=args.time,
+            forecast_hours=args.hours,
+            step_hours=args.step_hours,
+            bbox=args.bbox,
+            max_workers=args.workers,
+            force=args.force,
+            allow_missing=args.allow_missing,
+        )
+        print(str(res) if res is not None else "unavailable")
+    elif cmd == "run-openoil":
+        import json
+        from datetime import datetime, timezone
+
+        raw_start = str(args.start).strip().replace("_", " ").rstrip("Z")
+        start_dt = datetime.fromisoformat(raw_start).replace(tzinfo=timezone.utc)
+        z_val = float(args.depth_m)
+        if z_val > 0.0:
+            z_val = -z_val
+        spec = openoil_coupler.SpillReleaseSpec(
+            scenario_id=args.scenario_id,
+            name=args.name or args.scenario_id,
+            lon=float(args.lon),
+            lat=float(args.lat),
+            radius_m=float(args.radius_m),
+            z=z_val,
+            volume_m3=float(args.volume_m3),
+            duration_hours=float(args.duration_hours),
+            oil_type=str(args.oil_type),
+            num_elements=int(args.num_elements),
+            backtrack=bool(args.backtrack),
+            geojson_polygon=args.geojson,
+        )
+        res = openoil_coupler.run_openoil_simulation(
+            spec,
+            roms_run_dirs=args.roms_dirs,
+            out_nc_path=args.out,
+            start_time=start_dt,
+            forecast_hours=float(args.hours),
+            output_interval_minutes=int(args.output_interval_minutes),
+            wrf_dir=args.wrf_dir,
+            wave_file=args.wave_file,
+        )
+        print(json.dumps(res, indent=2))
