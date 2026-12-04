@@ -9,6 +9,7 @@ from typing import Sequence
 from airblender.cams2wps import convert_cams_to_wps
 from airblender.fetch import cams_eac4, cams_forecast, dynamics, ecmwf_ifs, era5_soil, merra2, opendata
 from airblender.icon_icbc import prepare_icon_ic, prepare_icon_latbc
+from airblender.ocean import ocean_fetch, roms_frc, roms_grid, roms_icbc, roms_nest, roms_tides
 from airblender.palm_dynamic import PALM_MODES, generate_palm_dynamic_driver
 from airblender.utils.time_io import parse_wrf_datetime
 from airblender.wrf_icbc import run_wrf_icbc
@@ -260,6 +261,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     dynamics.build_arg_parser(sub.add_parser("fetch-dynamics", help="Resolve and download highest-available dynamics with fallback"))
     era5_soil.build_arg_parser(sub.add_parser("fetch-era5-soil", help="Download ERA5 soil/surface NetCDFs"))
     merra2.build_arg_parser(sub.add_parser("fetch-merra2", help="Download NASA MERRA-2 GES DISC collections"))
+    roms_grid.build_arg_parser(sub.add_parser("build-roms-grid", help="Generate ROMS ocean_grd.nc"))
+    ocean_fetch.build_arg_parser(sub.add_parser("fetch-ocean", help="Download global 1/12 deg ocean analysis/forecast"))
+    roms_icbc.build_arg_parser(sub.add_parser("prep-roms-icbc", help="Generate ROMS ocean_ini.nc and ocean_bdy.nc"))
+    roms_nest.build_arg_parser(sub.add_parser("prep-roms-nest", help="Generate offline 1-way nested ROMS child ini/bdy"))
+    roms_frc.build_arg_parser(sub.add_parser("prep-roms-frc", help="Generate ROMS ocean_frc.nc"))
+    roms_tides.build_arg_parser(sub.add_parser("prep-roms-tides", help="Generate ROMS ocean_tides.nc"))
 
     args = parser.parse_args(argv)
     cmd = args.subcommand
@@ -390,4 +397,75 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_workers=args.max_workers,
             dry_run=args.dry_run,
             force=args.force,
+        )
+    elif cmd == "build-roms-grid":
+        roms_grid.build_roms_grid(
+            args.out,
+            lat_min=args.lat_min,
+            lat_max=args.lat_max,
+            lon_min=args.lon_min,
+            lon_max=args.lon_max,
+            dx_km=args.dx_km,
+            hmin=args.hmin,
+            hmax=args.hmax,
+            rx0_max=args.rx0_max,
+            open_boundaries=args.open_boundaries,
+            bathy_path=args.bathy,
+            force=args.force,
+        )
+    elif cmd == "fetch-ocean":
+        ocean_fetch.fetch_global_ocean(
+            args.start_date,
+            args.end_date,
+            args.bbox,
+            args.outdir,
+            provider=args.provider,
+            interval_hours=args.interval_hours,
+            force=args.force,
+        )
+    elif cmd == "prep-roms-icbc":
+        roms_icbc.build_roms_icbc(
+            args.grid,
+            args.ocean_files,
+            args.out_ini,
+            args.out_bdy,
+            cycle_dt=args.start_date,
+            end_dt=args.end_date,
+            n_levels=args.n_levels,
+            open_boundaries=args.open_boundaries,
+            warm_rst_path=args.warm_rst,
+        )
+    elif cmd == "prep-roms-nest":
+        roms_nest.build_roms_nested_icbc(
+            args.child_grid,
+            args.parent_run_dir,
+            args.out_ini,
+            args.out_bdy,
+            cycle_dt=args.start_date,
+            end_dt=args.end_date,
+            vtransform=args.vtransform,
+            vstretching=args.vstretching,
+            theta_s=args.theta_s,
+            theta_b=args.theta_b,
+            tcline=args.tcline,
+            n_levels=args.n_levels,
+            open_boundaries=args.open_boundaries,
+            bdy_interval_minutes=args.bdy_interval_minutes,
+            warm_rst_path=args.warm_rst,
+        )
+    elif cmd == "prep-roms-frc":
+        roms_frc.build_roms_frc(
+            args.date,
+            args.hours,
+            args.bbox,
+            args.out,
+            cache_dir=args.cache_dir,
+            force=args.force,
+        )
+    elif cmd == "prep-roms-tides":
+        roms_tides.build_roms_tides(
+            args.grid,
+            args.out,
+            reference_dt=args.ref_date,
+            tides_dir=args.tides_dir,
         )
