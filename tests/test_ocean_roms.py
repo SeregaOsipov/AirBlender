@@ -419,3 +419,47 @@ def test_open_boundary_corner_mask_and_nesting_split(tmp_path: Path) -> None:
         u_w3 = np.asarray(ds_b.variables["u_west"][3])
         ubar_calc = np.sum(u_w3 * hz_w, axis=0) / np.maximum(np.sum(hz_w, axis=0), 1e-4) * mu_c[:, 0]
         assert np.allclose(ubar_calc, np.asarray(ds_b.variables["ubar_west"][3]), atol=1e-4)
+
+
+def test_vector_coastline_mask_and_shallow_clamp(tmp_path: Path) -> None:
+    import shapefile
+    from shapely.geometry import Polygon
+
+    # Create synthetic land polygon covering west half (lon <= 51.2)
+    shp_path = tmp_path / "test_land.shp"
+    w = shapefile.Writer(str(shp_path))
+    w.field("ID", "N")
+    poly = Polygon([(50.0, 23.0), (51.2, 23.0), (51.2, 27.0), (50.0, 27.0), (50.0, 23.0)])
+    w.poly([list(poly.exterior.coords)])
+    w.record(1)
+    w.close()
+
+    lats = np.linspace(23.5, 26.5, 30)
+    lons = np.linspace(50.2, 52.8, 30)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    # Intentionally shallow (+0.2m dry in SRTM!) in eastern vector sea, and -5m wet in western vector land!
+    elev = np.where(lon2d >= 51.2, 0.2, -5.0)
+    elev = np.where(lon2d >= 52.0, -25.0, elev)
+
+    grd_nc = build_roms_grid(
+        tmp_path / "vec_grd.nc",
+        lat_min=23.5,
+        lat_max=26.5,
+        lon_min=50.2,
+        lon_max=52.8,
+        dx_km=20.0,
+        hmin=3.5,
+        rx0_max=0.20,
+        open_boundaries=("east",),
+        coastline_path=shp_path,
+        raw_elev_field=(lats, lons, elev),
+    )
+    with netCDF4.Dataset(grd_nc, "r") as ds:
+        mr = np.asarray(ds.variables["mask_rho"][:])
+        h = np.asarray(ds.variables["h"][:])
+        lon_r = np.asarray(ds.variables["lon_rho"][:])
+        assert np.all(mr[lon_r <= 51.19] == 0.0)
+        assert np.all(mr[1:-1, :][(lon_r[1:-1, :] >= 51.21) & (lon_r[1:-1, :] < 52.8)] == 1.0)
+        assert float(h[mr > 0.5].min()) >= 3.5 - 1e-6
+        assert ds.getncattr("coastline_source") == "test_land.shp"
+

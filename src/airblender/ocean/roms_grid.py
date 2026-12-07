@@ -5,8 +5,10 @@ import argparse
 from collections import deque
 import os
 from pathlib import Path
+import shutil
 from typing import Sequence
 import urllib.request
+import zipfile
 
 import netCDF4
 import numpy as np
@@ -18,7 +20,15 @@ OMEGA_EARTH = 7.292115e-5
 DEFAULT_PACIOOS_SRTM30_URL = (
     "https://pae-paha.pacioos.hawaii.edu/erddap/griddap/srtm30plus_v11_bathy.nc"
 )
+DEFAULT_ETOPO2022_15S_OPENDAP_TPL = (
+    "https://www.ngdc.noaa.gov/thredds/dodsC/global/ETOPO2022/15s/15s_surface_elev_netcdf/"
+    "ETOPO_2022_v1_15s_{ns}{lat_top:02d}{ew}{lon_left:03d}_surface.nc"
+)
+DEFAULT_IFREMER_GEBCO15S_URL = "https://erddap.ifremer.fr/erddap/griddap/gebco2021.nc"
 DEFAULT_ME_BATHY_PATH = Path("/scratch/Data/Ocean/bathymetry/srtm30plus_me_10N35N_31E65E.nc")
+DEFAULT_GULF_15S_BATHY_PATH = Path("/scratch/Data/Ocean/bathymetry/etopo2022_15s_gulf_21N32N_46E61E.nc")
+DEFAULT_GSHHG_ZIP_URL = "http://www.soest.hawaii.edu/pwessel/gshhg/gshhg-shp-2.3.7.zip"
+DEFAULT_GSHHS_F_SHP = Path("/scratch/Data/Ocean/coastlines/gshhg/GSHHS_shp/f/GSHHS_f_L1.shp")
 
 
 def compute_rx0(h: np.ndarray, mask_rho: np.ndarray) -> float:
@@ -224,6 +234,119 @@ def clean_connected_ocean_mask(
     return wet.astype(np.float64)
 
 
+def _etopo2022_15s_tile_urls(lat_min: float, lat_max: float, lon_min: float, lon_max: float) -> list[str]:
+    """Return overlapping 15x15 deg NOAA ETOPO 2022 15-arcsec OPeNDAP tile URLs for bbox."""
+    import math
+
+    # Each tile spans [lat_top - 15, lat_top] x [lon_left, lon_left + 15]
+    t0 = int(math.ceil((float(lat_min) + 1e-6) / 15.0)) * 15
+    t1 = int(math.ceil((float(lat_max) - 1e-6) / 15.0)) * 15
+    l0 = int(math.floor(float(lon_min) / 15.0)) * 15
+    l1 = int(math.floor((float(lon_max) - 1e-6) / 15.0)) * 15
+    urls: list[str] = []
+    for lat_top in range(max(-75, t0), min(90, t1) + 1, 15):
+        ns = "N" if lat_top >= 0 else "S"
+        for lon_left in range(max(-180, l0), min(165, l1) + 1, 15):
+            ew = "E" if lon_left >= 0 else "W"
+            urls.append(
+                DEFAULT_ETOPO2022_15S_OPENDAP_TPL.format(
+                    ns=ns,
+                    lat_top=abs(lat_top),
+                    ew=ew,
+                    lon_left=abs(lon_left),
+                )
+            )
+    return urls
+
+
+def fetch_bathy_15s_subset(
+    lat_min: float,
+    lat_max: float,
+    lon_min: float,
+    lon_max: float,
+    out_path: Path,
+) -> Path:
+    """Fetch 15-arcsecond (`~450 m`) bathymetry subset (NOAA NCEI ETOPO 2022 OPeNDAP -> Ifremer GEBCO ERDDAP)."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fp = out_path.with_suffix(f".nc.tmp.{os.getpid()}")
+
+    try:
+        urls = _etopo2022_15s_tile_urls(lat_min, lat_max, lon_min, lon_max)
+        print(f"[OceanGrid] Fetching NOAA ETOPO 2022 15\" OPeNDAP ({len(urls)} tile(s)) -> {out_path.name}")
+        slices = []
+        for u in urls:
+            with xr.open_dataset(u) as ds:
+                sub = ds["z"].sel(lat=slice(float(lat_min), float(lat_max)), lon=slice(float(lon_min), float(lon_max))).load()
+                if sub.size > 0:
+                    slices.append(sub)
+        if not slices:
+            raise RuntimeError("Empty ETOPO 2022 OPeNDAP tile selection")
+        merged = slices[0] if len(slices) == 1 else xr.combine_by_coords(slices, combine_attrs="drop")["z"]
+        sub_lats = np.asarray(merged["lat"].values, dtype=np.float64)
+        sub_lons = np.asarray(merged["lon"].values, dtype=np.float64)
+        sub_elev = np.asarray(merged.values, dtype=np.float32)
+
+        with netCDF4.Dataset(tmp_fp, "w", format="NETCDF4") as nc:
+            nc.setncattr("title", "NOAA ETOPO 2022 v1 15-arcsecond elevation subset")
+            nc.setncattr("source", "https://www.ngdc.noaa.gov/thredds/catalog/global/ETOPO2022/15s/")
+            nc.createDimension("latitude", len(sub_lats))
+            nc.createDimension("longitude", len(sub_lons))
+            vlat = nc.createVariable("latitude", "f8", ("latitude",))
+            vlat.units = "degrees_north"
+            vlat[:] = sub_lats
+            vlon = nc.createVariable("longitude", "f8", ("longitude",))
+            vlon.units = "degrees_east"
+            vlon[:] = sub_lons
+            ve = nc.createVariable("elev", "f4", ("latitude", "longitude"), fill_value=np.float32(np.nan), zlib=True, complevel=1)
+            ve.units = "meters"
+            ve.positive = "up"
+            ve[:] = sub_elev
+        os.replace(tmp_fp, out_path)
+        return out_path
+    except Exception as exc:
+        if tmp_fp.exists():
+            tmp_fp.unlink()
+        print(f"[OceanGrid] ETOPO 2022 OPeNDAP failed ({exc}); trying Ifremer GEBCO 15\" ERDDAP...")
+
+    url = (
+        f"{DEFAULT_IFREMER_GEBCO15S_URL}"
+        f"?elevation[({float(lat_min):.4f}):({float(lat_max):.4f})][({float(lon_min):.4f}):({float(lon_max):.4f})]"
+    )
+    print(f"[OceanGrid] Fetching GEBCO 15\" ERDDAP -> {out_path.name}")
+    req = urllib.request.Request(url, headers={"User-Agent": "airblender-ocean/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_fp, "wb") as fout:
+            shutil.copyfileobj(resp, fout, length=1024 * 1024)
+        os.replace(tmp_fp, out_path)
+    finally:
+        if tmp_fp.exists():
+            try:
+                tmp_fp.unlink()
+            except OSError:
+                pass
+    return out_path
+
+
+def _bathy_covers_bbox(cand: Path, lat_min: float, lat_max: float, lon_min: float, lon_max: float) -> bool:
+    if not (cand.is_file() and cand.stat().st_size > 0):
+        return False
+    try:
+        with xr.open_dataset(cand) as ds:
+            lat_c = "latitude" if "latitude" in ds.coords else "lat"
+            lon_c = "longitude" if "longitude" in ds.coords else "lon"
+            lats = np.asarray(ds[lat_c].values, dtype=np.float64)
+            lons = np.asarray(ds[lon_c].values, dtype=np.float64)
+            return bool(
+                lats.min() <= lat_min + 0.05
+                and lats.max() >= lat_max - 0.05
+                and lons.min() <= lon_min + 0.05
+                and lons.max() >= lon_max - 0.05
+            )
+    except Exception:
+        return False
+
+
 def ensure_bathymetry_file(
     lat_min: float,
     lat_max: float,
@@ -231,43 +354,53 @@ def ensure_bathymetry_file(
     lon_max: float,
     bathy_path: str | Path | None = None,
 ) -> Path:
-    """Return a local bathymetry NetCDF covering `[lat_min..lat_max, lon_min..lon_max]`."""
-    candidates: list[Path] = []
-    if bathy_path is not None:
-        candidates.append(Path(bathy_path))
+    """Return local bathymetry NetCDF covering `[lat_min..lat_max, lon_min..lon_max]` (preferring 15\" ETOPO2022/GEBCO)."""
     data_dir = Path(os.environ.get("DATA_DIR", "/scratch/Data"))
-    candidates.append(data_dir / "Ocean" / "bathymetry" / "srtm30plus_me_10N35N_31E65E.nc")
-    candidates.append(DEFAULT_ME_BATHY_PATH)
+    bathy_dir = data_dir / "Ocean" / "bathymetry"
 
-    for cand in candidates:
-        if cand.is_file() and cand.stat().st_size > 0:
-            try:
-                with xr.open_dataset(cand) as ds:
-                    lat_c = "latitude" if "latitude" in ds.coords else "lat"
-                    lon_c = "longitude" if "longitude" in ds.coords else "lon"
-                    lats = np.asarray(ds[lat_c].values, dtype=np.float64)
-                    lons = np.asarray(ds[lon_c].values, dtype=np.float64)
-                    if (
-                        lats.min() <= lat_min + 0.05
-                        and lats.max() >= lat_max - 0.05
-                        and lons.min() <= lon_min + 0.05
-                        and lons.max() >= lon_max - 0.05
-                    ):
-                        return cand
-            except Exception:
-                pass
+    if bathy_path is not None:
+        bp = Path(bathy_path)
+        if _bathy_covers_bbox(bp, lat_min, lat_max, lon_min, lon_max):
+            return bp
+    else:
+        for cand in (
+            bathy_dir / "etopo2022_15s_gulf_21N32N_46E61E.nc",
+            DEFAULT_GULF_15S_BATHY_PATH,
+        ):
+            if _bathy_covers_bbox(cand, lat_min, lat_max, lon_min, lon_max):
+                return cand
 
     pad = 0.5
     la0 = max(-89.9, float(lat_min) - pad)
     la1 = min(89.9, float(lat_max) + pad)
     lo0 = float(lon_min) - pad
     lo1 = float(lon_max) + pad
-    cache_dir = data_dir / "Ocean" / "bathymetry"
-    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    bname = str(bathy_path).lower() if bathy_path is not None else ""
+    prefer_15s = (bathy_path is None) or any(k in bname for k in ("15s", "etopo", "gebco", "srtm15"))
+    target_15 = (
+        Path(bathy_path)
+        if (bathy_path is not None and any(k in bname for k in ("15s", "etopo", "gebco", "srtm15")))
+        else bathy_dir / f"etopo2022_15s_{la0:.1f}_{la1:.1f}_{lo0:.1f}_{lo1:.1f}.nc"
+    )
+    if prefer_15s:
+        try:
+            return fetch_bathy_15s_subset(la0, la1, lo0, lo1, target_15)
+        except Exception as exc:
+            print(f"[OceanGrid] Warning: 15\" bathymetry fetch failed ({exc}); falling back to SRTM30+.")
+
+    for cand in (
+        bathy_dir / "srtm30plus_me_10N35N_31E65E.nc",
+        DEFAULT_ME_BATHY_PATH,
+    ):
+        if _bathy_covers_bbox(cand, lat_min, lat_max, lon_min, lon_max):
+            return cand
+
+    bathy_dir.mkdir(parents=True, exist_ok=True)
     target = (
         Path(bathy_path)
         if bathy_path is not None
-        else cache_dir / f"srtm30plus_{la0:.1f}_{la1:.1f}_{lo0:.1f}_{lo1:.1f}.nc"
+        else bathy_dir / f"srtm30plus_{la0:.1f}_{la1:.1f}_{lo0:.1f}_{lo1:.1f}.nc"
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     url = f"{DEFAULT_PACIOOS_SRTM30_URL}?elev[({la0:.3f}):({la1:.3f})][({lo0:.3f}):({lo1:.3f})]"
@@ -281,6 +414,84 @@ def ensure_bathymetry_file(
             fout.write(chunk)
     os.replace(tmp_fp, target)
     return target
+
+
+def ensure_coastline_shapefile(coastline_path: str | Path | None = "auto") -> Path | None:
+    """Resolve full-resolution vector land shapefile (`GSHHS_f_L1.shp`), downloading once if missing."""
+    if coastline_path is None or str(coastline_path).strip().lower() in ("none", "false", "off", "0"):
+        return None
+    data_dir = Path(os.environ.get("DATA_DIR", "/scratch/Data"))
+    candidates: list[Path] = []
+    if str(coastline_path).strip().lower() != "auto":
+        candidates.append(Path(coastline_path))
+    candidates.extend([
+        data_dir / "Ocean" / "coastlines" / "gshhg" / "GSHHS_shp" / "f" / "GSHHS_f_L1.shp",
+        DEFAULT_GSHHS_F_SHP,
+    ])
+    for cand in candidates:
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+
+    # Attempt one-time download & extraction of GSHHS full+high land polygons
+    gshhg_dir = data_dir / "Ocean" / "coastlines" / "gshhg"
+    gshhg_dir.mkdir(parents=True, exist_ok=True)
+    zip_fp = gshhg_dir / f"gshhg-shp-2.3.7.zip.tmp.{os.getpid()}"
+    try:
+        print(f"[OceanGrid] Downloading GSHHG full-resolution coastline -> {gshhg_dir}")
+        req = urllib.request.Request(DEFAULT_GSHHG_ZIP_URL, headers={"User-Agent": "airblender-ocean/1.0"})
+        with urllib.request.urlopen(req, timeout=300) as resp, open(zip_fp, "wb") as fout:
+            shutil.copyfileobj(resp, fout, length=1024 * 1024)
+        with zipfile.ZipFile(zip_fp, "r") as zf:
+            members = [m for m in zf.namelist() if m.startswith(("GSHHS_shp/f/GSHHS_f_L1.", "GSHHS_shp/h/GSHHS_h_L1."))]
+            for m in members:
+                zf.extract(m, path=gshhg_dir)
+    except Exception as exc:
+        print(f"[OceanGrid] Warning: GSHHG download failed ({exc}); falling back if Natural Earth exists.")
+    finally:
+        if zip_fp.exists():
+            zip_fp.unlink()
+
+    for cand in candidates:
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+
+    ne_fallback = Path.home() / ".local" / "share" / "cartopy" / "shapefiles" / "natural_earth" / "physical" / "ne_50m_land.shp"
+    return ne_fallback if ne_fallback.is_file() else None
+
+
+def compute_vector_ocean_mask(
+    lon_rho: np.ndarray,
+    lat_rho: np.ndarray,
+    coastline_shp: str | Path,
+) -> np.ndarray:
+    """Compute boolean ocean mask (`True` = sea) using vector land polygons overlapping the grid bbox."""
+    import cartopy.io.shapereader as shpreader
+    import shapely
+    from shapely.geometry import box
+    from shapely.ops import unary_union
+
+    bbox_geom = box(
+        float(np.min(lon_rho)) - 0.1,
+        float(np.min(lat_rho)) - 0.1,
+        float(np.max(lon_rho)) + 0.1,
+        float(np.max(lat_rho)) + 0.1,
+    )
+    land_parts = []
+    for geom in shpreader.Reader(str(coastline_shp)).geometries():
+        if geom.is_empty:
+            continue
+        if geom.intersects(bbox_geom):
+            clipped = geom.intersection(bbox_geom)
+            if not clipped.is_empty:
+                land_parts.append(clipped)
+
+    if not land_parts:
+        return np.ones(lon_rho.shape, dtype=bool)
+
+    land_union = unary_union(land_parts)
+    shapely.prepare(land_union)
+    is_land = shapely.contains_xy(land_union, lon_rho, lat_rho)
+    return ~np.asarray(is_land, dtype=bool)
 
 
 def _interp_bathymetry(
@@ -345,6 +556,7 @@ def build_roms_grid(
     rx0_max: float = 0.22,
     open_boundaries: Sequence[str] = ("east",),
     bathy_path: str | Path | None = None,
+    coastline_path: str | Path | None = "auto",
     raw_elev_field: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     land_elev_threshold: float = -1.0,
     force: bool = False,
@@ -413,6 +625,8 @@ def build_roms_grid(
     xl = float(x_rho[:, -1].mean() - x_rho[:, 0].mean())
     el = float(y_rho_m[-1, :].mean() - y_rho_m[0, :].mean())
 
+    bathy_src_label = "raw_elev_field"
+    coast_src_label = "bathymetry_threshold"
     if raw_elev_field is not None:
         lats_src, lons_src, elev_src = [np.asarray(a, dtype=np.float64) for a in raw_elev_field]
         if lats_src[0] > lats_src[-1]:
@@ -438,9 +652,19 @@ def build_roms_grid(
         depth_raw = RegularGridInterpolator(
             (lats_src, lons_src), raw_depth, bounds_error=False, fill_value=0.0
         )(pts).reshape(lat_rho.shape)
+        if coastline_path is not None and str(coastline_path).strip().lower() not in ("auto", "none", "false", "off", "0"):
+            shp = ensure_coastline_shapefile(coastline_path)
+            if shp is not None:
+                wet0 = compute_vector_ocean_mask(lon_rho, lat_rho, shp)
+                coast_src_label = shp.name
     else:
         bf = ensure_bathymetry_file(lat_min, lat_max, lon_min, lon_max, bathy_path=bathy_path)
+        bathy_src_label = bf.name
         wet0, depth_raw = _interp_bathymetry(bf, lon_rho, lat_rho, land_elev_threshold=land_elev_threshold)
+        shp = ensure_coastline_shapefile(coastline_path)
+        if shp is not None:
+            wet0 = compute_vector_ocean_mask(lon_rho, lat_rho, shp)
+            coast_src_label = shp.name
 
     mask_rho = clean_connected_ocean_mask(wet0, open_boundaries=open_boundaries, prune_dead_ends=True)
     if not np.any(mask_rho > 0.5):
@@ -466,6 +690,8 @@ def build_roms_grid(
             nc.setncattr("type", "ROMS grid file (airblender.ocean.roms_grid)")
             nc.setncattr("Conventions", "CF-1.6")
             nc.setncattr("rx0", float(actual_rx0))
+            nc.setncattr("bathymetry_source", bathy_src_label)
+            nc.setncattr("coastline_source", coast_src_label)
             nc.createDimension("xi_rho", n_xi_rho)
             nc.createDimension("xi_u", n_xi_rho - 1)
             nc.createDimension("xi_v", n_xi_rho)
@@ -547,7 +773,8 @@ def build_arg_parser(parser: argparse.ArgumentParser | None = None) -> argparse.
     parser.add_argument("--hmax", type=float, default=3400.0)
     parser.add_argument("--rx0-max", type=float, default=0.22)
     parser.add_argument("--open-boundaries", nargs="+", default=["east"])
-    parser.add_argument("--bathy", default=None, help="Optional cached SRTM30+ bathymetry NetCDF")
+    parser.add_argument("--bathy", default=None, help="Optional cached bathymetry NetCDF (SRTM15+/SRTM30+)")
+    parser.add_argument("--coastline", default="auto", help="Vector land shapefile (GSHHS_f_L1.shp), 'auto', or 'none'")
     parser.add_argument("--force", action="store_true")
     return parser
 
@@ -567,5 +794,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         rx0_max=args.rx0_max,
         open_boundaries=args.open_boundaries,
         bathy_path=args.bathy,
+        coastline_path=args.coastline,
         force=args.force,
     )

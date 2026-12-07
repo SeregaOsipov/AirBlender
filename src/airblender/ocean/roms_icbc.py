@@ -237,7 +237,7 @@ def _try_extract_warm_restart(
             t_wet = temp[:, wet]
             if not (np.all(np.isfinite(t_wet)) and np.all(np.isfinite(s_wet))):
                 return None
-            if float(np.nanmax(s_wet)) > 55.0 or float(np.nanmin(s_wet)) < 0.0:
+            if float(np.nanmax(s_wet)) > 55.0 or float(np.nanmin(s_wet)) < 5.0:
                 return None
             if float(np.nanmax(t_wet)) > 45.0 or float(np.nanmin(t_wet)) < -3.0:
                 return None
