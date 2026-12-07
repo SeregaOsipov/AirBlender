@@ -463,3 +463,111 @@ def test_vector_coastline_mask_and_shallow_clamp(tmp_path: Path) -> None:
         assert float(h[mr > 0.5].min()) >= 3.5 - 1e-6
         assert ds.getncattr("coastline_source") == "test_land.shp"
 
+
+def test_auto_rebuild_on_geometry_change_and_bathy_non_overwrite(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import xarray as xr
+    import airblender.ocean.roms_grid as rg
+
+    lats = np.linspace(23.0, 28.0, 30)
+    lons = np.linspace(49.0, 56.0, 35)
+    elev = np.full((30, 35), -50.0, dtype=np.float64)
+    grd_fp = tmp_path / "ocean_grd.nc"
+
+    # 1. Build baseline 20 km grid, verify cache hit leaves mtime unchanged
+    rg.build_roms_grid(
+        grd_fp,
+        lat_min=24.0,
+        lat_max=27.0,
+        lon_min=50.0,
+        lon_max=55.0,
+        dx_km=20.0,
+        open_boundaries=("east",),
+        coastline_path=None,
+        raw_elev_field=(lats, lons, elev),
+    )
+    mtime_0 = grd_fp.stat().st_mtime_ns
+    with netCDF4.Dataset(grd_fp, "r") as ds:
+        shape_20km = (len(ds.dimensions["eta_rho"]), len(ds.dimensions["xi_rho"]))
+
+    rg.build_roms_grid(
+        grd_fp,
+        lat_min=24.0,
+        lat_max=27.0,
+        lon_min=50.0,
+        lon_max=55.0,
+        dx_km=20.0,
+        open_boundaries=("east",),
+        coastline_path=None,
+        raw_elev_field=(lats, lons, elev),
+    )
+    assert grd_fp.stat().st_mtime_ns == mtime_0
+
+    # 2. Change dx_km -> 10 km without force=True -> auto-rebuild with larger shape
+    rg.build_roms_grid(
+        grd_fp,
+        lat_min=24.0,
+        lat_max=27.0,
+        lon_min=50.0,
+        lon_max=55.0,
+        dx_km=10.0,
+        open_boundaries=("east",),
+        coastline_path=None,
+        raw_elev_field=(lats, lons, elev),
+    )
+    with netCDF4.Dataset(grd_fp, "r") as ds:
+        shape_10km = (len(ds.dimensions["eta_rho"]), len(ds.dimensions["xi_rho"]))
+    assert shape_10km[0] > shape_20km[0] and shape_10km[1] > shape_20km[1]
+
+    # 3. Change lat_max without force=True -> auto-rebuild with updated northern endpoint
+    rg.build_roms_grid(
+        grd_fp,
+        lat_min=24.0,
+        lat_max=27.5,
+        lon_min=50.0,
+        lon_max=55.0,
+        dx_km=10.0,
+        open_boundaries=("east",),
+        coastline_path=None,
+        raw_elev_field=(lats, lons, elev),
+    )
+    with netCDF4.Dataset(grd_fp, "r") as ds:
+        assert float(ds.variables["lat_rho"][-1, 0]) == pytest.approx(27.5, abs=1e-4)
+
+    # 4. ensure_bathymetry_file must NEVER overwrite an existing region's bathy file
+    data_dir = tmp_path / "data"
+    bathy_dir = data_dir / "Ocean" / "bathymetry"
+    bathy_dir.mkdir(parents=True)
+    gulf_bathy = bathy_dir / "etopo2022_15s_gulf_21N32N_46E61E.nc"
+    xr.Dataset(
+        {"z": (("lat", "lon"), np.full((4, 4), -40.0, dtype=np.float32))},
+        coords={"lat": np.linspace(21.0, 32.0, 4), "lon": np.linspace(46.0, 61.0, 4)},
+    ).to_netcdf(gulf_bathy)
+    gulf_bytes = gulf_bathy.read_bytes()
+
+    fetch_calls: list[Path] = []
+
+    def _fake_fetch(lat_min: float, lat_max: float, lon_min: float, lon_max: float, out_path: Path) -> Path:
+        fetch_calls.append(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        xr.Dataset(
+            {"z": (("lat", "lon"), np.full((6, 6), -200.0, dtype=np.float32))},
+            coords={"lat": np.linspace(lat_min, lat_max, 6), "lon": np.linspace(lon_min, lon_max, 6)},
+        ).to_netcdf(out_path)
+        return out_path
+
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setattr(rg, "fetch_bathy_15s_subset", _fake_fetch)
+
+    new_bathy = rg.ensure_bathymetry_file(34.0, 36.0, 18.0, 22.0, bathy_path=gulf_bathy)
+    assert gulf_bathy.read_bytes() == gulf_bytes
+    assert new_bathy.name == "etopo2022_15s_33.5_36.5_17.5_22.5.nc"
+    assert len(fetch_calls) == 1
+
+    # Second call with bathy_path="auto" reuses the newly cached bbox NetCDF without re-fetching
+    reused = rg.ensure_bathymetry_file(34.0, 36.0, 18.0, 22.0, bathy_path="auto")
+    assert reused == new_bathy
+    assert len(fetch_calls) == 1
+
+

@@ -358,17 +358,27 @@ def ensure_bathymetry_file(
     data_dir = Path(os.environ.get("DATA_DIR", "/scratch/Data"))
     bathy_dir = data_dir / "Ocean" / "bathymetry"
 
+    if bathy_path is not None and str(bathy_path).strip().lower() in ("", "auto", "none", "false"):
+        bathy_path = None
+
+    explicit_new_target: Path | None = None
     if bathy_path is not None:
         bp = Path(bathy_path)
         if _bathy_covers_bbox(bp, lat_min, lat_max, lon_min, lon_max):
             return bp
-    else:
-        for cand in (
-            bathy_dir / "etopo2022_15s_gulf_21N32N_46E61E.nc",
-            DEFAULT_GULF_15S_BATHY_PATH,
-        ):
-            if _bathy_covers_bbox(cand, lat_min, lat_max, lon_min, lon_max):
-                return cand
+        if bp.is_file():
+            # Protect an existing bathymetry archive for another region (e.g. copied YAML template)
+            print(f"[OceanGrid] Note: {bp} exists for a different bbox; using regional bbox-keyed cache instead.")
+        else:
+            explicit_new_target = bp
+
+    cached_15s: list[Path] = []
+    if bathy_dir.is_dir():
+        cached_15s.extend(sorted(bathy_dir.glob("etopo2022_15s_*.nc")))
+    cached_15s.append(DEFAULT_GULF_15S_BATHY_PATH)
+    for cand in cached_15s:
+        if _bathy_covers_bbox(cand, lat_min, lat_max, lon_min, lon_max):
+            return cand
 
     pad = 0.5
     la0 = max(-89.9, float(lat_min) - pad)
@@ -376,11 +386,11 @@ def ensure_bathymetry_file(
     lo0 = float(lon_min) - pad
     lo1 = float(lon_max) + pad
 
-    bname = str(bathy_path).lower() if bathy_path is not None else ""
-    prefer_15s = (bathy_path is None) or any(k in bname for k in ("15s", "etopo", "gebco", "srtm15"))
+    bname = str(explicit_new_target).lower() if explicit_new_target is not None else ""
+    prefer_15s = (explicit_new_target is None) or any(k in bname for k in ("15s", "etopo", "gebco", "srtm15"))
     target_15 = (
-        Path(bathy_path)
-        if (bathy_path is not None and any(k in bname for k in ("15s", "etopo", "gebco", "srtm15")))
+        explicit_new_target
+        if (explicit_new_target is not None and any(k in bname for k in ("15s", "etopo", "gebco", "srtm15")))
         else bathy_dir / f"etopo2022_15s_{la0:.1f}_{la1:.1f}_{lo0:.1f}_{lo1:.1f}.nc"
     )
     if prefer_15s:
@@ -389,17 +399,18 @@ def ensure_bathymetry_file(
         except Exception as exc:
             print(f"[OceanGrid] Warning: 15\" bathymetry fetch failed ({exc}); falling back to SRTM30+.")
 
-    for cand in (
-        bathy_dir / "srtm30plus_me_10N35N_31E65E.nc",
-        DEFAULT_ME_BATHY_PATH,
-    ):
+    cached_30s: list[Path] = []
+    if bathy_dir.is_dir():
+        cached_30s.extend(sorted(bathy_dir.glob("srtm30plus_*.nc")))
+    cached_30s.append(DEFAULT_ME_BATHY_PATH)
+    for cand in cached_30s:
         if _bathy_covers_bbox(cand, lat_min, lat_max, lon_min, lon_max):
             return cand
 
     bathy_dir.mkdir(parents=True, exist_ok=True)
     target = (
-        Path(bathy_path)
-        if bathy_path is not None
+        explicit_new_target
+        if explicit_new_target is not None
         else bathy_dir / f"srtm30plus_{la0:.1f}_{la1:.1f}_{lo0:.1f}_{lo1:.1f}.nc"
     )
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -543,6 +554,36 @@ def _interp_bathymetry(
     return wet_interp >= 0.5, depth_interp
 
 
+def _cached_grid_matches(
+    grid_fp: Path,
+    *,
+    n_eta_rho: int,
+    n_xi_rho: int,
+    lat_min: float,
+    lat_max: float,
+    lon_min: float,
+    lon_max: float,
+    tol_deg: float = 5e-3,
+) -> bool:
+    """Return True if an existing `ocean_grd.nc` matches the requested shape and bounds."""
+    if not (grid_fp.is_file() and grid_fp.stat().st_size > 0):
+        return False
+    try:
+        with netCDF4.Dataset(grid_fp, "r") as ds:
+            if len(ds.dimensions["eta_rho"]) != n_eta_rho or len(ds.dimensions["xi_rho"]) != n_xi_rho:
+                return False
+            lat_r = ds.variables["lat_rho"]
+            lon_r = ds.variables["lon_rho"]
+            return (
+                abs(float(lat_r[0, 0]) - float(lat_min)) <= tol_deg
+                and abs(float(lat_r[-1, 0]) - float(lat_max)) <= tol_deg
+                and abs(float(lon_r[0, 0]) - float(lon_min)) <= tol_deg
+                and abs(float(lon_r[0, -1]) - float(lon_max)) <= tol_deg
+            )
+    except Exception:
+        return False
+
+
 def build_roms_grid(
     out_path: str | Path,
     *,
@@ -567,9 +608,6 @@ def build_roms_grid(
     `raw_elev_field`, if passed `(lats_1d, lons_1d, elev_2d)`, bypasses file lookup (for tests).
     """
     out_fp = Path(out_path)
-    if not force and out_fp.is_file() and out_fp.stat().st_size > 0:
-        return out_fp
-
     lat_mid = 0.5 * (float(lat_min) + float(lat_max))
     dx_m = float(dx_km) * 1000.0
     dlon_rad = dx_m / (R_EARTH_M * np.cos(np.deg2rad(lat_mid)))
@@ -580,6 +618,23 @@ def build_roms_grid(
     y1 = np.log(np.tan(np.pi / 4.0 + np.deg2rad(lat_max) / 2.0))
     n_xi_rho = max(int(round((float(lon_max) - float(lon_min)) / dlon_deg)) + 1, 12)
     n_eta_rho = max(int(round((y1 - y0) / dlon_rad)) + 1, 12)
+
+    if not force:
+        if _cached_grid_matches(
+            out_fp,
+            n_eta_rho=n_eta_rho,
+            n_xi_rho=n_xi_rho,
+            lat_min=float(lat_min),
+            lat_max=float(lat_max),
+            lon_min=float(lon_min),
+            lon_max=float(lon_max),
+        ):
+            return out_fp
+        if out_fp.is_file() and out_fp.stat().st_size > 0:
+            print(
+                f"[OceanGrid] Cached grid {out_fp} geometry differs from requested spec "
+                f"({n_eta_rho}x{n_xi_rho}, [{lat_min}..{lat_max}, {lon_min}..{lon_max}]); rebuilding..."
+            )
 
     lon_1d_rho = np.linspace(float(lon_min), float(lon_max), n_xi_rho, dtype=np.float64)
     dlon_deg = float(lon_1d_rho[1] - lon_1d_rho[0])
