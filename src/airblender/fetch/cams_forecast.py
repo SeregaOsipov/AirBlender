@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import ctypes
+import ctypes.util
 import datetime as dt
 import json
 import math
@@ -52,6 +54,23 @@ _PRINT_LOCK = threading.Lock()
 _NETCDF_LOCK = threading.Lock()
 _MERGE_LOCK = threading.Lock()
 _THREAD_LOCAL = threading.local()
+
+
+def _silence_hdf5_diag() -> None:
+    """Disable thread-local HDF5 C stderr auto-diagnostics (`HDF5-DIAG`) when opening new `.nc.tmp` files."""
+    if getattr(_THREAD_LOCAL, "hdf5_diag_silenced", False):
+        return
+    try:
+        lib_name = ctypes.util.find_library("hdf5") or "libhdf5.so"
+        lib = ctypes.CDLL(lib_name)
+        fn = getattr(lib, "H5Eset_auto2", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p]
+            fn.restype = ctypes.c_int
+            fn(0, None, None)
+        _THREAD_LOCAL.hdf5_diag_silenced = True
+    except Exception:
+        pass
 
 SURFACE_VARS = [
     "surface_pressure",
@@ -556,6 +575,7 @@ def convert_grib_to_cdm_nc(grib_path: str, nc_path: str, is_3d: bool = False) ->
                             target_dims = tuple(d for d in target_order if d in ds.dims)
 
                             if not header_written:
+                                _silence_hdf5_diag()
                                 ds_coords = xr.Dataset(coords=ds.coords, attrs=ds.attrs)
                                 ds_coords.to_netcdf(tmp_nc, mode="w")
                                 ds_coords.close()
