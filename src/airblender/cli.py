@@ -9,7 +9,17 @@ from typing import Sequence
 from airblender.cams2wps import convert_cams_to_wps
 from airblender.fetch import cams_eac4, cams_forecast, dynamics, ecmwf_ifs, era5_soil, merra2, opendata
 from airblender.icon_icbc import prepare_icon_ic, prepare_icon_latbc
-from airblender.ocean import ocean_fetch, openoil_coupler, roms_frc, roms_grid, roms_icbc, roms_nest, roms_tides, wave_fetch
+from airblender.ocean import (
+    ocean_fetch,
+    openoil_coupler,
+    roms_frc,
+    roms_grid,
+    roms_icbc,
+    roms_nest,
+    roms_tides,
+    sar_slick_fetch,
+    wave_fetch,
+)
 from airblender.palm_dynamic import PALM_MODES, generate_palm_dynamic_driver
 from airblender.utils.time_io import parse_wrf_datetime
 from airblender.wrf_icbc import run_wrf_icbc
@@ -268,6 +278,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     roms_frc.build_arg_parser(sub.add_parser("prep-roms-frc", help="Generate ROMS ocean_frc.nc"))
     roms_tides.build_arg_parser(sub.add_parser("prep-roms-tides", help="Generate ROMS ocean_tides.nc"))
     wave_fetch.build_arg_parser(sub.add_parser("fetch-wave", help="Download ECMWF OpenData 0.25-deg wave & Stokes drift"))
+    sar_slick_fetch.build_arg_parser(sub.add_parser("fetch-sar-slicks", help="Fetch Sentinel-1 SAR oil slicks from Cerulean OGC API"))
     openoil_coupler.build_arg_parser(sub.add_parser("run-openoil", help="Run 3D OpenOil trajectory & weathering model"))
 
     args = parser.parse_args(argv)
@@ -484,6 +495,21 @@ def main(argv: Sequence[str] | None = None) -> None:
             allow_missing=args.allow_missing,
         )
         print(str(res) if res is not None else "unavailable")
+    elif cmd == "fetch-sar-slicks":
+        import json
+
+        cat = sar_slick_fetch.build_sar_slick_catalog(
+            start_time=args.start,
+            end_time=args.end,
+            bbox=tuple(float(v) for v in args.bbox),
+            min_confidence=float(args.min_confidence),
+            local_geojson_path=args.local_geojson,
+            wind_nc_path=args.wind_nc,
+            max_slicks=int(args.max_slicks),
+            fetch_remote=not bool(args.no_remote),
+            output_geojson_path=args.out,
+        )
+        print(json.dumps(cat["summary"], indent=2))
     elif cmd == "run-openoil":
         import json
         from datetime import datetime, timezone

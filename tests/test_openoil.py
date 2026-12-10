@@ -211,3 +211,176 @@ def test_wind_adapter_and_openoil_forward_and_backtrack(tmp_path: Path) -> None:
         assert len(times) >= 4
         assert times[-1] < times[0]
         assert float(np.sum(np.ma.filled(ds.variables["mass_evaporated"][:], 0.0))) == 0.0
+
+
+def test_sar_slick_catalog_filters_and_multispill_openoil(tmp_path: Path) -> None:
+    import json
+    from airblender.ocean.openoil_coupler import run_multispill_openoil_simulation
+    from airblender.ocean.sar_slick_fetch import (
+        OIL_CLASS_CRUDE,
+        OIL_CLASS_IFO180,
+        build_sar_slick_catalog,
+    )
+
+    ocean_nc = tmp_path / "synthetic_ocean.nc"
+    _make_synthetic_cf_ocean(ocean_nc)
+
+    # Create local wind adapter CF grid with a calm pocket at lat < 25.3 (wind 1.4 m/s -> gated out)
+    # and active Bragg-scattering wind >= 2.5 m/s further north (lat >= 25.4).
+    wind_nc = tmp_path / "synthetic_wind.nc"
+    with netCDF4.Dataset(wind_nc, "w") as nc:
+        nc.Conventions = "CF-1.6"
+        nc.createDimension("time", 6)
+        nc.createDimension("latitude", 10)
+        nc.createDimension("longitude", 10)
+        vt = nc.createVariable("time", "f8", ("time",))
+        vt.units = "seconds since 2026-12-03 00:00:00"
+        vt[:] = np.arange(6) * 3600.0
+        vla = nc.createVariable("latitude", "f8", ("latitude",))
+        vla[:] = np.linspace(25.0, 26.0, 10)
+        vlo = nc.createVariable("longitude", "f8", ("longitude",))
+        vlo[:] = np.linspace(51.5, 52.8, 10)
+        lats_v = np.asarray(vla[:])
+        u = np.full((6, 10, 10), 4.0, dtype=np.float32)
+        v = np.full((6, 10, 10), -3.0, dtype=np.float32)
+        calm_mask = lats_v < 25.3
+        u[:, calm_mask, :] = 1.0
+        v[:, calm_mask, :] = 1.0  # |U10| = 1.41 m/s < 2.5 m/s Bragg threshold
+        nc.createVariable("x_wind", "f4", ("time", "latitude", "longitude"))[:] = u
+        nc.createVariable("y_wind", "f4", ("time", "latitude", "longitude"))[:] = v
+
+    raw_fc = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "slick_vessel_hi",
+                "properties": {
+                    "slick_timestamp": "2026-12-03T00:00:00Z",
+                    "machine_confidence": 0.91,
+                    "source_type_1_ids": ["470000111"],
+                    "max_source_collated_score": 0.45,
+                },
+                "geometry": {
+                    "type": "MultiPolygon",
+                    "coordinates": [[[[52.00, 25.55], [52.04, 25.55], [52.04, 25.58], [52.00, 25.58], [52.00, 25.55]]]],
+                },
+            },
+            {
+                "type": "Feature",
+                "id": "slick_vessel_dup_lower_conf",
+                "properties": {
+                    "slick_timestamp": "2026-12-03T02:00:00Z",
+                    "machine_confidence": 0.78,
+                    "source_type_1_ids": ["470000111"],
+                    "max_source_collated_score": 0.35,
+                },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[52.00, 25.55], [52.04, 25.55], [52.04, 25.58], [52.00, 25.58], [52.00, 25.55]]],
+                },
+            },
+            {
+                "type": "Feature",
+                "id": "slick_crude_later",
+                "properties": {
+                    "slick_timestamp": "2026-12-03T02:00:00Z",
+                    "machine_confidence": 0.86,
+                    "max_source_collated_score": -0.5,
+                },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[52.30, 25.60], [52.33, 25.60], [52.33, 25.63], [52.30, 25.63], [52.30, 25.60]]],
+                },
+            },
+            {
+                "type": "Feature",
+                "id": "slick_calm_lookalike",
+                "properties": {
+                    "slick_timestamp": "2026-12-03T01:00:00Z",
+                    "machine_confidence": 0.95,
+                },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[52.05, 25.12], [52.08, 25.12], [52.08, 25.15], [52.05, 25.15], [52.05, 25.12]]],
+                },
+            },
+            {
+                "type": "Feature",
+                "id": "slick_low_conf",
+                "properties": {
+                    "slick_timestamp": "2026-12-03T01:00:00Z",
+                    "machine_confidence": 0.42,
+                },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[52.20, 25.70], [52.23, 25.70], [52.23, 25.73], [52.20, 25.73], [52.20, 25.70]]],
+                },
+            },
+        ],
+    }
+    raw_geojson_path = tmp_path / "sar_input.geojson"
+    raw_geojson_path.write_text(json.dumps(raw_fc), encoding="utf-8")
+
+    catalog_path = tmp_path / "sar_catalog.geojson"
+    catalog = build_sar_slick_catalog(
+        start_time=datetime(2026, 12, 3, 0, 0, tzinfo=timezone.utc),
+        end_time=datetime(2026, 12, 3, 5, 0, tzinfo=timezone.utc),
+        bbox=(51.0, 24.5, 53.5, 26.5),
+        min_confidence=0.70,
+        local_geojson_path=raw_geojson_path,
+        wind_nc_path=wind_nc,
+        fetch_remote=False,
+        particles_per_slick=20,
+        output_geojson_path=catalog_path,
+    )
+    assert catalog_path.is_file()
+    fc = catalog["summary"]["filter_counts"]
+    assert fc["rejected_confidence"] == 1
+    assert fc["rejected_wind_gate"] == 1
+    assert fc["deduplicated"] == 1
+    assert catalog["summary"]["total_active_slicks"] == 2
+
+    slicks = catalog["slicks"]
+    assert [s["slick_id"] for s in slicks] == ["slick_vessel_hi", "slick_crude_later"]
+    assert [s["origin_marker"] for s in slicks] == [0, 1]
+    assert slicks[0]["oil_type"] == OIL_CLASS_IFO180
+    assert slicks[1]["oil_type"] == OIL_CLASS_CRUDE
+
+    # Execute grouped multi-oil-class OpenOil merge preserving master UTC timeline & origin_marker
+    out_nc = tmp_path / "traj_multispill.nc"
+    res = run_multispill_openoil_simulation(
+        slicks,
+        roms_run_dirs=[],
+        roms_cf_files=[ocean_nc],
+        out_nc_path=out_nc,
+        start_time=datetime(2026, 12, 3, 0, 0, tzinfo=timezone.utc),
+        forecast_hours=4.0,
+        output_interval_minutes=60,
+        run_backtracks_near_qatar=False,
+    )
+    assert res["total_active_slicks"] == 2
+    assert len(res["oil_classes_run"]) == 2
+    assert out_nc.is_file()
+    with netCDF4.Dataset(out_nc, "r") as ds:
+        assert len(ds.dimensions["time"]) == 5
+        assert len(ds.dimensions["trajectory"]) == 40
+        om = np.unique(np.ma.asarray(ds.variables["origin_marker"][:, -1]).compressed())
+        assert set(int(x) for x in om) == {0, 1}
+        # Marker 1 (released at +2h) must be masked at T=0h and active by T=4h
+        m1_mask = np.ma.asarray(ds.variables["origin_marker"][20:, 0]).mask
+        assert np.all(m1_mask)
+        m1_active_end = np.ma.asarray(ds.variables["lon"][20:, -1]).compressed()
+        assert m1_active_end.size == 20
+
+    # Zero-slick catalog must return cleanly without failing
+    empty_res = run_multispill_openoil_simulation(
+        [],
+        roms_run_dirs=[],
+        roms_cf_files=[ocean_nc],
+        out_nc_path=tmp_path / "traj_empty.nc",
+        start_time=datetime(2026, 12, 3, 0, 0, tzinfo=timezone.utc),
+        forecast_hours=4.0,
+    )
+    assert empty_res["total_active_slicks"] == 0
+    assert empty_res["trajectory_nc"] is None
